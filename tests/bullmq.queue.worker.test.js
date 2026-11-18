@@ -1,15 +1,3 @@
-/**
- * Phase 4A: BullMQ Background Worker Infrastructure Test Suite
- *
- * Verifies:
- * 1. Configuration & Feature Flag Validation (defaults to false, prerequisite checks).
- * 2. Producer vs Worker Connection Options (bounded vs maxRetriesPerRequest: null).
- * 3. Queue Producer Lifecycle, Status Probes & Idempotent Shutdown.
- * 4. Deterministic Job IDs & Bounded Retention Options.
- * 5. Media Cleanup Worker Processor (Idempotency, key path validation, retry propagation).
- * 6. Worker Process Lifecycle & Graceful Bounded Shutdown.
- * 7. Express Readiness Probe & Storage Service Integration.
- */
 
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
