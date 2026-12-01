@@ -1,4 +1,6 @@
 import express from "express";
+import { getStorageAdapter } from "./services/storage.service.js";
+import { startPhotoCleanupSweep } from "./services/photoCleanup.service.js";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
 import mongoose from "mongoose";
@@ -80,6 +82,7 @@ validateJwtConfig({ exitOnError: true });
 
 const app = express();
 const server = createServer(app);
+let stopPhotoCleanupSweep;
 server.on("clientError", (err, socket) => {
   if (socket && !socket.destroyed) {
     socket.destroy();
@@ -588,6 +591,10 @@ const start = async ({ exitOnError = true } = {}) => {
       });
     });
 
+    if (process.env.NODE_ENV !== "test") {
+      stopPhotoCleanupSweep = startPhotoCleanupSweep(getStorageAdapter);
+      server.once("close", stopPhotoCleanupSweep);
+    }
     return { app, server, connectionDb, redisClient, socketAdapterClients };
   } catch (listenErr) {
     const listenCode = (listenErr && listenErr.code) ? ` [${listenErr.code}]` : "";
@@ -629,6 +636,7 @@ const gracefulShutdown = async (
     return;
   }
   isShuttingDown = true;
+  stopPhotoCleanupSweep?.();
   console.log(`Received ${signal}. Initiating graceful shutdown...`);
 
   let timedOut = false;
