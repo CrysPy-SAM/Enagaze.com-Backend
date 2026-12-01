@@ -13,7 +13,7 @@ import { corsOptions } from "../config/cors.js";
 import { toMessageDto, toPublicProfile } from "../serializers/profile.serializer.js";
 import { checkUserEligibility } from "../services/eligibility.service.js";
 import { broadcastChatMessage, sendChatMessage } from "../services/chatSend.service.js";
-import { calculateUserUnreadCount } from "./chat.controller.js";
+import { calculateUserUnreadCount } from "../services/chatUnread.service.js";
 import {
     recordCallInitiated,
     recordCallAccepted,
