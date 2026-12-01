@@ -402,6 +402,17 @@ describe("Phase 3A: Redis/Valkey Foundation & Reliability Suite", () => {
     // 4. Health & Readiness Probes Integration
     // =========================================================================
     describe("4. Health, Liveness & Readiness Probes", () => {
+        it("optional initial Redis failure retains a reconnecting client", async () => {
+            process.env.REDIS_ENABLED = "true";
+            process.env.REDIS_URL = "redis://127.0.0.1:1";
+            const mock = createMockRedisClient({ status: "reconnecting" });
+            mock.connect = async () => { throw new Error("isolated connection refused"); };
+            assert.equal(await initRedisClient({ waitForReady: false, clientFactory: () => mock }), mock);
+            assert.equal(getRedisStatus().ready, false);
+            mock.status = "ready";
+            assert.equal(getRedisStatus().ready, true);
+        });
+
         it("Liveness probe (GET /health) returns 200 OK independently of Redis state", async () => {
             _setClientForTesting(null);
             process.env.REDIS_ENABLED = "true";
@@ -437,17 +448,20 @@ describe("Phase 3A: Redis/Valkey Foundation & Reliability Suite", () => {
             assert.equal(res.body.redis, "connected");
         });
 
-        it("Readiness probe fails with 503 and redis: 'disconnected' when Redis is disconnected", async () => {
+        it("Readiness probe stays ready and redis: 'disconnected' when Redis is disconnected", async () => {
             Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true, writable: true });
             process.env.REDIS_ENABLED = "true";
             const mock = createMockRedisClient({ status: "connecting" });
             _setClientForTesting(mock);
 
             const res = await request(app).get("/api/v1/health");
-            assert.equal(res.status, 503);
-            assert.equal(res.body.ready, false);
+            assert.equal(res.status, 200);
+            assert.equal(res.body.ready, true);
             assert.equal(res.body.database, "connected");
             assert.equal(res.body.redis, "disconnected");
+            mock.status = "ready";
+            assert.equal((await request(app).get("/readyz")).body.redis, "connected");
+
         });
 
         it("Readiness response never exposes hostnames, ports, credentials, or URLs", async () => {
