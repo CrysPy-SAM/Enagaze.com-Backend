@@ -52,7 +52,6 @@ export const getProducerConnectionConfig = (redisConfig) => {
         lazyConnect: true,
         connectTimeout: 5000,
         retryStrategy: (times) => {
-            if (times > 5) return null;
             return Math.min(times * 200, 1000);
         },
         tls: config.tls ? {} : undefined,
