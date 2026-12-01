@@ -78,6 +78,16 @@ To prevent any disruption to live users:
 
 ---
 
+### 2.3 Direct-call replica limit
+
+Run exactly one API/Socket.IO replica while direct calling is enabled. The
+active session, participant socket ownership and ringing timer live in the API
+process. The Redis adapter forwards packets and MongoDB stores call history.
+Neither restores sessions on restart or shares direct-call ownership across API
+processes. Expect active calls to end during a restart. Keep the API replica
+count at one until shared session state and a two-replica call test are in place.
+The optional BullMQ worker is a separate process and does not host calls.
+
 ## 3. Environment Variables Reference
 
 ### 3.1 Live API Web Service (Current Production)
