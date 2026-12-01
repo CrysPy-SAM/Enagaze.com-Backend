@@ -176,6 +176,105 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
         inMemoryConversations = [];
     });
 
+    describe("Direct call session authorization and socket ownership", () => {
+        const callerId = mockUserA._id.toString();
+        const calleeId = mockUserB._id.toString();
+        const command = (client, event, data) => client.timeout(2000).emitWithAck(event, data);
+        const eventOnce = (emitter, event) => new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => {
+                emitter.off(event, onEvent);
+                reject(new Error(`Timed out waiting for ${event}`));
+            }, 2000);
+            function onEvent(data) {
+                clearTimeout(timeout);
+                resolve(data);
+            }
+            emitter.once(event, onEvent);
+        });
+
+        async function open(t, token) {
+            const { client, error } = await connectClient(port, token);
+            t.after(() => client.disconnect());
+            assert.ifError(error);
+            return client;
+        }
+
+        async function ring(caller) {
+            inMemoryMatches.push({ userPair: Match.getCanonicalPair(callerId, calleeId), status: "active" });
+            const ack = await command(caller, "call:initiate", { targetUserId: calleeId });
+            assert.equal(ack.success, true);
+            return { callId: ack.callId };
+        }
+
+        it("admits the call owners, including a callee connecting after a notification", async (t) => {
+            const caller = await open(t, tokenA);
+            const data = await ring(caller);
+            const callee = await open(t, tokenB);
+            assert.equal((await command(caller, "call:join", data)).success, true);
+            assert.equal((await command(callee, "call:join", data)).success, false);
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            assert.equal((await command(callee, "call:join", data)).success, true);
+            assert.ok(ioServer.sockets.sockets.get(callee.id).rooms.has("direct-call:" + data.callId));
+        });
+
+        it("requires a current session for admission, signaling and terminal commands", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const outsider = await open(t, tokenC);
+            const data = await ring(caller);
+            const signalData = { ...data, targetUserId: calleeId, signal: { type: "offer", sdp: "fixture" } };
+            assert.equal((await command(caller, "call:signal", signalData)).code, "CALL_NOT_CONNECTED");
+            assert.equal((await command(outsider, "call:join", data)).code, "CALL_UNAUTHORIZED");
+            assert.equal((await command(outsider, "call:end", data)).code, "CALL_UNAUTHORIZED");
+            assert.equal((await command(outsider, "call:decline", data)).code, "CALL_UNAUTHORIZED");
+            assert.equal((await command(caller, "call:join", { callId: "missing-test-session" })).code, "CALL_NOT_FOUND");
+
+            const cancelled = eventOnce(callee, "call:ended");
+            assert.equal((await command(caller, "call:end", data)).success, true);
+            assert.equal((await cancelled).callId, data.callId);
+            for (const event of ["call:join", "call:accept", "call:signal", "call:end", "call:decline"]) {
+                assert.equal((await command(callee, event, signalData)).code, "CALL_NOT_FOUND");
+            }
+        });
+
+        it("rejects an acceptance after the ringing deadline even before timer cleanup", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const data = await ring(caller);
+            const realNow = Date.now;
+            const clock = t.mock.method(Date, "now", () => realNow() + 36000);
+            try {
+                assert.equal((await command(callee, "call:accept", data)).code, "CALL_NOT_FOUND");
+                assert.equal((await command(caller, "call:join", data)).code, "CALL_NOT_FOUND");
+            } finally {
+                clock.mock.restore();
+            }
+        });
+
+        it("ignores an unrelated socket disconnect and finalizes an owner disconnect once", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const extra = await open(t, tokenA);
+            const data = await ring(caller);
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            assert.equal((await command(extra, "call:join", data)).code, "CALL_UNAUTHORIZED");
+
+            let endedCount = 0;
+            callee.on("call:ended", () => { endedCount += 1; });
+            const unrelatedDisconnected = eventOnce(ioServer.sockets.sockets.get(extra.id), "disconnect");
+            extra.disconnect();
+            await unrelatedDisconnected;
+            assert.equal((await command(caller, "call:join", data)).success, true);
+            assert.equal(endedCount, 0);
+
+            const ended = eventOnce(callee, "call:ended");
+            caller.disconnect();
+            assert.deepEqual(await ended, { ...data, reason: "partner_disconnected" });
+            assert.equal((await command(callee, "call:end", data)).code, "CALL_NOT_FOUND");
+            assert.equal(endedCount, 1);
+        });
+    });
+
     describe("1. Connection Authorization on Call Initiation", () => {
         it("initiates direct call when A and B have an established active connection", async () => {
             const canonicalPair = Match.getCanonicalPair(mockUserA._id, mockUserB._id);
