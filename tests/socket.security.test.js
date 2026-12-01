@@ -1,3 +1,4 @@
+import { Match } from "../src/models/match.model.js";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -112,7 +113,17 @@ describe("Batch 4 Socket.IO Security, Authorization & Abuse Prevention Suite", (
         if (server) await new Promise((res) => server.close(res));
     });
 
+    let previousConversationUpdate;
+    let previousMessageUpdate;
+    let previousMatchFindById;
+
     beforeEach(() => {
+        previousConversationUpdate = Conversation.updateOne;
+        previousMessageUpdate = Message.updateOne;
+        previousMatchFindById = Match.findById;
+        Conversation.updateOne = async () => ({ matchedCount: 1, modifiedCount: 1 });
+        Message.updateOne = async () => ({ modifiedCount: 1 });
+        Match.findById = () => ({ select: async () => ({ status: "active" }) });
         randomTesting.clearAll();
         _testingRateLimits.clearAll();
 
@@ -170,6 +181,9 @@ describe("Batch 4 Socket.IO Security, Authorization & Abuse Prevention Suite", (
     });
 
     afterEach(() => {
+        Conversation.updateOne = previousConversationUpdate;
+        Message.updateOne = previousMessageUpdate;
+        Match.findById = previousMatchFindById;
         User.findById = originalFindById;
         Conversation.findById = originalConvFindById;
         Message.findOne = originalMsgFindOne;
