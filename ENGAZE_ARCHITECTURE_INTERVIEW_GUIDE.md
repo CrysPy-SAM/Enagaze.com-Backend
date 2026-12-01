@@ -1,5 +1,7 @@
 # Engaze.com — Complete Full Stack Architecture & Technical Interview Guide
 
+For current operating constraints, see the [canonical architecture](CORE_SYSTEM_ARCHITECTURE.md). These interview notes are historical.
+
 > **Target Audience**: Full Stack Developer & Backend Software Engineer Interviews  
 > **Repository Roots**: Frontend (`D:\code\Engaze.com\frontend`), Backend (`D:\code\Engaze.com\backend`)  
 > **Live Production Deployments**:  
@@ -95,7 +97,7 @@ Every technology choice in Engaze was selected to solve a concrete dating app en
 - **Age Verification Invariant**: Hard rule enforced across models and routes (`calculateExactAge(dob) >= 18`). Prevents underage access at the database validator level.
 
 ### 1.5 Media Upload Architecture
-- **Zero-Server-Hop Upload**: The server **never** buffers large photo uploads.
+- **Presigned uploads**: Clients can upload to object storage directly. The development proxy and confirmation inspection can handle bytes in Express.
   1. Client sends declared MIME and size to `POST /api/v1/users/profile/photo/upload-url`.
   2. Server validates constraints (max 5MB, JPEG/PNG/WebP), generates an S3 presigned PUT URL with an HMAC-signed upload token (`s3Signer.service.js`).
   3. Client uploads directly from browser to AWS S3.
@@ -105,7 +107,7 @@ Every technology choice in Engaze was selected to solve a concrete dating app en
 ### 1.6 Real-Time Communication & WebRTC
 - **Signaling Server**: Socket.IO 4.7 running on the shared Express HTTP server.
   - Handles presence leases, typing indicators, read receipts, and direct 1-on-1 WebRTC call negotiation.
-- **WebRTC Peer-to-Peer**: Browsers exchange SDP offers/answers and ICE candidates through Socket.IO, but all audio/video media streams flow **directly P2P** between user devices, consuming zero server bandwidth.
+- **WebRTC Peer-to-Peer**: Browsers exchange SDP offers/answers and ICE candidates through Socket.IO, and audio/video uses a direct path or a TURN relay selected by ICE.
 - **STUN/TURN Configuration**: Configured via `src/config/webrtc.js`. Defaults to Google public STUN (`stun:stun.l.google.com:19302`) with RFC 5766 ephemeral HMAC TURN token generation when `TURN_SECRET` is provided.
 
 ### 1.7 Redis & BullMQ Architecture
@@ -353,7 +355,7 @@ sequenceDiagram
         Signal->>Callee: emit("call:signal", { candidate })
 
         note over Caller, Callee: Direct Peer-to-Peer Media Channel Established!
-        Caller <===> Callee: Direct P2P SRTP Audio / Video Stream (Zero Server Bandwidth!)
+        Caller <===> Callee: WebRTC audio/video via a direct or TURN-relayed path
     else Callee Declines Call
         Callee->>Signal: emit("call:decline", { callId })
         Signal->>Caller: emit("call:declined", { callId })
@@ -560,7 +562,7 @@ flowchart LR
 - **Code to Inspect**: [backend/src/models/match.model.js](file:///d:/code/Engaze.com/backend/src/models/match.model.js#L45-L50), [backend/src/services/matching.service.js](file:///d:/code/Engaze.com/backend/src/services/matching.service.js#L50-L90).
 
 #### Q4: Why is WebRTC media peer-to-peer rather than routed through a Media Server (SFU/MCU)?
-- **English Answer**: Engaze is designed for 1-on-1 dating interactions and speed dating. For two participants, P2P delivers the lowest possible latency because packets take the direct physical route between peers without an intermediate server hop. Furthermore, routing video through an SFU requires costly high-bandwidth cloud infrastructure. We use our backend solely as an un-opinionated signaling relay for SDP offers, answers, and ICE candidate trickling.
+- **English Answer**: Engaze is designed for 1-on-1 dating interactions and speed dating. For two participants, a direct ICE path can avoid a relay hop when the network permits it. TURN can relay media when ICE selects a relay path. Furthermore, routing video through an SFU requires costly high-bandwidth cloud infrastructure. We use our backend solely as an un-opinionated signaling relay for SDP offers, answers, and ICE candidate trickling.
 - **Hinglish**: Dating app me calling 1-on-1 hoti hai, group calls nahi hote. P2P se dono users ke beech lowest latency milti hai kyunki video packet direct travel karte hain. Agar hum SFU/MCU lagate toh bohot zyada cloud bandwidth aur server cost lagti. Hamara Express server sirf shuru me signaling (SDP offer/answer exchange) karwata hai, uske baad video direct dono users ke browser ke beech chalti hai.
 - **Likely Follow-Up**: What happens when users are behind strict symmetric NATs or corporate firewalls that block direct UDP packets?
 - **Code to Inspect**: [backend/src/config/webrtc.js](file:///d:/code/Engaze.com/backend/src/config/webrtc.js#L62-L115), [backend/src/controllers/socketManager.js](file:///d:/code/Engaze.com/backend/src/controllers/socketManager.js#L600-L750).
@@ -604,7 +606,7 @@ flowchart LR
 - **Code to Inspect**: [backend/src/app.js](file:///d:/code/Engaze.com/backend/src/app.js#L588-L685).
 
 #### Q10: How does the application scale horizontally if multiple backend instances are deployed?
-- **English Answer**: The backend is architected for horizontal scalability through Redis:
+- **English Answer**: Redis supports selected cross-node features. Direct calling still requires one API replica:
   - **Socket.IO**: Uses `@socket.io/redis-adapter` with dedicated pub/sub Redis connections so broadcasts reach clients on any instance.
   - **Presence**: Migrated from local memory to Redis Sorted Sets with expiring socket leases.
   - **Rate Limiting**: Uses `rate-limit-redis` to share sliding-window request counters across instances.
