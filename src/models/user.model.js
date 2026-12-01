@@ -101,6 +101,10 @@ const userSchema = new Schema(
             type: [String],
             default: []
         },
+        photoCleanup: {
+            type: [{ _id: false, key: String, dueAt: Date }],
+            default: [],
+        },
         interests: {
             type: [String],
             default: []
@@ -169,6 +173,7 @@ const userSchema = new Schema(
                 delete ret.password;
                 delete ret.token;
                 delete ret.__v;
+                delete ret.photoCleanup;
                 return ret;
             }
         },
@@ -178,6 +183,7 @@ const userSchema = new Schema(
                 delete ret.password;
                 delete ret.token;
                 delete ret.__v;
+                delete ret.photoCleanup;
                 return ret;
             }
         }
@@ -211,6 +217,8 @@ userSchema.index({ isProfileComplete: 1, name: 1 });
 // High-performance compound indexes for adult discovery feed filtering and cursor pagination
 userSchema.index({ isProfileComplete: 1, dob: 1, _id: -1 });
 userSchema.index({ isProfileComplete: 1, gender: 1, dob: 1, _id: -1 });
+
+userSchema.index({ "photoCleanup.dueAt": 1 }, { sparse: true });
 
 const User = mongoose.model("User", userSchema);
 
