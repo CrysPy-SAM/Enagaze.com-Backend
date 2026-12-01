@@ -177,14 +177,18 @@ Create a dedicated IAM user or role for the backend with the following minimal p
 
 ---
 
-## 5. Lifecycle Rules for Abandoned Uploads
+## 5. Object cleanup and abandoned uploads
 
-Because presigned PUT uploads travel directly from browser to S3, a client might upload bytes to S3 but abandon the flow before calling `/confirm`.
+A profile photo replacement or removal writes cleanup intent with the profile
+change. The API sweep retries due work even when Redis is unavailable. The
+optional BullMQ worker needs Redis, the API's MongoDB database and its S3
+storage namespace. Both deletion paths check ownership and current references.
 
-To prevent orphaned storage consumption:
-1. Configure an S3 / R2 Lifecycle Rule on prefix `profile-photos/`:
-   - **Abort incomplete multipart uploads**: 7 days.
-   - **Delete unconfirmed or expired objects**: Tag confirmed objects, or create a weekly cleanup job to prune unreferenced storage objects.
+A presigned upload abandoned before confirmation can leave an object with no
+cleanup intent. The live application does not scan the bucket for such objects.
+Avoid attaching a blanket expiration policy to the live profile photo prefix.
+Any future abandoned-upload policy needs a way to distinguish staged objects
+from confirmed ones. See the [canonical architecture](../CORE_SYSTEM_ARCHITECTURE.md).
 
 ---
 
