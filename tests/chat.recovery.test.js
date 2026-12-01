@@ -1,3 +1,4 @@
+import { applyConversationUpdate, claimMessageDispatch } from "./helpers/chatSendPersistence.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -286,6 +287,10 @@ describe("Prompt 9: Reliable Chat Reconnect, Acknowledgement Retry & Message Rec
             };
         };
 
+        Conversation.updateOne = async (filter, update) =>
+            applyConversationUpdate(inMemoryConversations, filter, update);
+        Message.updateOne = async (filter, update) =>
+            claimMessageDispatch(inMemoryMessages, filter, update);
         Conversation.findById = (id) => {
             const found = inMemoryConversations.find((c) => c._id.toString() === id.toString()) || null;
             if (found) {
@@ -440,6 +445,7 @@ describe("Prompt 9: Reliable Chat Reconnect, Acknowledgement Retry & Message Rec
                     sender: senderUser,
                     content: found.content,
                     clientTempId: found.clientTempId,
+                    sendPending: found.sendPending,
                     readBy: found.readBy,
                     createdAt: found.createdAt,
                     updatedAt: found.updatedAt,
@@ -829,6 +835,117 @@ describe("Prompt 9: Reliable Chat Reconnect, Acknowledgement Retry & Message Rec
 
             clientA.disconnect();
             clientB.disconnect();
+        });
+
+        it("repairs a failed REST summary on socket retry and dispatches once", async (t) => {
+            const { client: sender } = await connectClient(port, { auth: { token: tokenA } });
+            const { client: receiver } = await connectClient(port, { auth: { token: tokenB } });
+            t.after(() => { sender.disconnect(); receiver.disconnect(); });
+            const events = [];
+            receiver.on("chat:new-message", (message) => events.push(message._id));
+            const update = Conversation.updateOne;
+            const failedUpdate = t.mock.method(Conversation, "updateOne", async () => {
+                throw new Error("Injected summary failure");
+            });
+            const payload = { conversationId: testConversationId, content: "Recover me", clientTempId: "recover-summary" };
+            const failed = await request(app)
+                .post(`/api/v1/conversations/${testConversationId}/messages`)
+                .set("Authorization", `Bearer ${tokenA}`)
+                .send(payload);
+            assert.equal(failed.status, 500);
+            assert.equal(inMemoryMessages.length, 1);
+            assert.equal(inMemoryConversations[0].lastMessage, null);
+            assert.equal(events.length, 0);
+
+            failedUpdate.mock.restore();
+            assert.equal(Conversation.updateOne, update);
+            const [repaired, restRetry] = await Promise.all([
+                sender.timeout(2000).emitWithAck("chat:send", payload),
+                request(app)
+                    .post(`/api/v1/conversations/${testConversationId}/messages`)
+                    .set("Authorization", `Bearer ${tokenA}`)
+                    .send(payload),
+            ]);
+            assert.equal(restRetry.status, 200);
+            assert.equal(restRetry.body.duplicate, true);
+            assert.equal(restRetry.body.message._id, repaired.message._id);
+            assert.equal(repaired.success, true);
+            assert.equal(repaired.duplicate, true);
+            assert.equal(repaired.message._id, String(inMemoryMessages[0]._id));
+            assert.equal(String(inMemoryConversations[0].lastMessage), repaired.message._id);
+            assert.equal(inMemoryConversations[0].lastMessageAt.getTime(), inMemoryMessages[0].createdAt.getTime());
+            await sender.timeout(2000).emitWithAck("chat:send", payload);
+            await receiver.timeout(2000).emitWithAck("chat:join", { conversationId: testConversationId });
+            assert.deepEqual(events, [repaired.message._id]);
+            assert.equal(inMemoryMessages.length, 1);
+        });
+
+        it("does not reopen or broadcast a repaired message behind a clear cutoff", async (t) => {
+            const { client: receiver } = await connectClient(port, { auth: { token: tokenB } });
+            t.after(() => receiver.disconnect());
+            let eventCount = 0;
+            receiver.on("chat:new-message", () => { eventCount += 1; });
+            const conversation = inMemoryConversations[0];
+            const legacy = new Message({
+                conversation: testConversationId, sender: mockUserA._id,
+                content: "Already cleared", clientTempId: "legacy-clear",
+            });
+            await legacy.save();
+            conversation.hiddenFor = [mockUserB._id];
+            conversation.clearedAt = [{ user: mockUserB._id, at: legacy.createdAt }];
+            const retry = await request(app)
+                .post(`/api/v1/conversations/${testConversationId}/messages`)
+                .set("Authorization", `Bearer ${tokenA}`)
+                .send({ content: legacy.content, clientTempId: legacy.clientTempId });
+            assert.equal(retry.status, 200);
+            assert.equal(retry.body.duplicate, true);
+            assert.equal(String(conversation.lastMessage), retry.body.message._id);
+            assert.deepEqual(conversation.hiddenFor.map(String), [String(mockUserB._id)]);
+            await receiver.timeout(2000).emitWithAck("chat:join", { conversationId: testConversationId });
+            assert.equal(eventCount, 0);
+        });
+
+        it("keeps the latest preview when the older write finishes last at the same timestamp", async (t) => {
+            const { client: sender } = await connectClient(port, { auth: { token: tokenB } });
+            t.after(() => sender.disconnect());
+            const save = Message.prototype.save;
+            const timestamp = new Date();
+            t.mock.method(Message.prototype, "save", function () {
+                this.createdAt = timestamp;
+                return save.call(this);
+            });
+            const update = Conversation.updateOne;
+            let release;
+            let reached;
+            const gate = new Promise((resolve) => { release = resolve; });
+            const waiting = new Promise((resolve) => { reached = resolve; });
+            t.mock.method(Conversation, "updateOne", async (filter, pipeline) => {
+                if (String(pipeline[0].$set.lastMessage) === String(inMemoryMessages[0]._id)) {
+                    reached();
+                    await gate;
+                }
+                return update(filter, pipeline);
+            });
+            const older = request(app)
+                .post(`/api/v1/conversations/${testConversationId}/messages`)
+                .set("Authorization", `Bearer ${tokenA}`)
+                .send({ content: "Older preview", clientTempId: "older" })
+                .then((response) => response);
+            try {
+                await Promise.race([waiting, older.then(() => assert.fail("Older send did not wait for summary"))]);
+                const newer = await sender.timeout(2000).emitWithAck("chat:send", {
+                    conversationId: testConversationId, content: "Newer preview", clientTempId: "newer",
+                });
+                assert.equal(newer.success, true);
+                release();
+                assert.equal((await older).status, 201);
+                assert.equal(String(inMemoryConversations[0].lastMessage), newer.message._id);
+                assert.equal(inMemoryConversations[0].lastMessageAt.getTime(), timestamp.getTime());
+                assert.equal(inMemoryMessages.find((message) => String(message._id) === newer.message._id).content, "Newer preview");
+            } finally {
+                release();
+                await older;
+            }
         });
 
         it("Requirement 13: Two authenticated participants can reconnect and exchange messages", async () => {
