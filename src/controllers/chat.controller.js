@@ -8,6 +8,7 @@ import { getIO } from "./socketManager.js";
 import { toPublicProfile, toSenderProfile, toMessageDto } from "../serializers/profile.serializer.js";
 import { getPresenceForViewer } from "../services/presence.service.js";
 import { checkUserEligibility } from "../services/eligibility.service.js";
+import { broadcastChatMessage, sendChatMessage } from "../services/chatSend.service.js";
 import { safeLean } from "../utils/queryHelper.js";
 import { sendChatMessagePush } from "../services/fcm.service.js";
 
@@ -800,175 +801,45 @@ const sendMessageRest = async (req, res) => {
     }
 
     try {
-        const conversation = await Conversation.findById(conversationId);
-        if (!conversation) {
-            return res.status(httpStatus.NOT_FOUND).json({
-                success: false,
-                message: "Conversation not found",
-            });
-        }
-
-        const isParticipant = conversation.participants.some(
-            (p) => (p?._id || p).toString() === req.user._id.toString()
-        );
-        if (!isParticipant) {
-            return res.status(httpStatus.FORBIDDEN).json({
-                success: false,
-                message: "You are not authorized to send messages in this conversation",
-            });
-        }
-
-        // Authoritative caller eligibility check
-        const callerEligibility = checkUserEligibility(req.user);
-        if (!callerEligibility.isEligible) {
-            return res.status(httpStatus.FORBIDDEN).json({
-                success: false,
-                code: callerEligibility.code,
-                message: callerEligibility.reason,
-                missingFields: callerEligibility.missingFields,
-            });
-        }
-
-        const otherParticipantId = conversation.participants.find(
-            (p) => p.toString() !== req.user._id.toString()
-        );
-
-        // Run block check, match status, and idempotency lookup concurrently to collapse 3 round-trips into 1
-        const [isBlocked, match, existing] = await Promise.all([
-            otherParticipantId ? Block.isBlockedBidirectional(req.user._id, otherParticipantId) : Promise.resolve(false),
-            conversation.match ? safeLean(Match.findById(conversation.match).select("status")) : Promise.resolve(null),
-            sanitizedTempId
-                ? Message.findOne({
-                      conversation: conversationId,
-                      sender: req.user._id,
-                      clientTempId: sanitizedTempId,
-                  }).populate({ path: "sender", select: "name photos" })
-                : Promise.resolve(null),
-        ]);
-
-        if (isBlocked) {
-            return res.status(httpStatus.FORBIDDEN).json({
-                success: false,
-                code: "BLOCKED_USER",
-                message: "You cannot message this user.",
-            });
-        }
-
-        if (match) {
-            if (match.status === "unmatched") {
-                return res.status(httpStatus.FORBIDDEN).json({
-                    success: false,
-                    code: "MATCH_UNMATCHED",
-                    message: "This match has been unmatched.",
-                });
-            }
-            if (match.status !== "active") {
-                return res.status(httpStatus.FORBIDDEN).json({
-                    success: false,
-                    code: "MATCH_NOT_ACTIVE",
-                    message: "An active accepted connection is required to access messages.",
-                });
-            }
-        }
-
-        if (existing) {
-            return res.status(httpStatus.OK).json({
-                success: true,
-                message: toMessageDto(existing),
-                duplicate: true,
-            });
-        }
-
-        const newMessage = new Message({
-            conversation: conversationId,
-            sender: req.user._id,
-            content: trimmed,
-            clientTempId: sanitizedTempId,
-            readBy: [req.user._id],
+        const result = await sendChatMessage({
+            conversationId, sender: req.user, content: trimmed, clientTempId: sanitizedTempId,
         });
-
-        await newMessage.save();
-
-        // Update conversation summary
-        conversation.lastMessage = newMessage._id;
-        conversation.lastMessageAt = newMessage.createdAt;
-        if (conversation.hiddenFor && conversation.hiddenFor.length > 0) {
-            conversation.hiddenFor = [];
-        }
-        await conversation.save();
-
-        // Attach sender profile without an extra round-trip to database
-        newMessage.sender = {
-            _id: req.user._id,
-            name: req.user.name,
-            photos: req.user.photos,
-        };
-        const messageDto = toMessageDto(newMessage);
-        if (!messageDto.sender || !messageDto.sender._id || messageDto.sender.name === "Engaze Member") {
-            messageDto.sender = {
-                _id: req.user._id ? req.user._id.toString() : String(req.user),
-                name: req.user.name || "Engaze Member",
-                photos: Array.isArray(req.user.photos) ? req.user.photos : [],
+        if (result.error) {
+            const errors = {
+                NOT_FOUND: "Conversation not found",
+                NOT_PARTICIPANT: "You are not authorized to send messages in this conversation",
+                BLOCKED_USER: "You cannot message this user.",
+                MATCH_UNMATCHED: "This match has been unmatched.",
+                MATCH_NOT_ACTIVE: "An active accepted connection is required to access messages.",
             };
-        }
-
-        // Broadcast to conversation room AND all participant user rooms
-        const io = req.app?.get("io") || getIO();
-        if (io) {
-            const roomName = `conversation:${conversationId}`;
-            let broadcast = io.to(roomName);
-            if (Array.isArray(conversation.participants)) {
-                for (const p of conversation.participants) {
-                    broadcast = broadcast.to(`user:${p.toString()}`);
-                }
+            const { error, eligibility } = result;
+            const body = { success: false, message: eligibility?.reason || errors[error] };
+            if (eligibility) {
+                body.code = eligibility.code;
+                body.missingFields = eligibility.missingFields;
+            } else if (error !== "NOT_FOUND" && error !== "NOT_PARTICIPANT") {
+                body.code = error;
             }
-            broadcast.emit("chat:new-message", messageDto);
+            return res.status(error === "NOT_FOUND" ? httpStatus.NOT_FOUND : httpStatus.FORBIDDEN).json(body);
         }
 
-        // Send background push notification to other participant
-        if (Array.isArray(conversation.participants)) {
-            const otherParticipant = conversation.participants.find(
-                (p) => (p?._id || p).toString() !== req.user._id.toString()
-            );
-            if (otherParticipant) {
-                const recipientId = otherParticipant?._id || otherParticipant;
+        const { message, duplicate, shouldDispatch, participants, recipientId } = result;
+        if (shouldDispatch) {
+            broadcastChatMessage(req.app?.get("io") || getIO(), conversationId, participants, message);
+            if (recipientId) {
                 sendChatMessagePush({
-                    recipientId,
-                    sender: req.user,
-                    content: messageDto.content,
-                    mediaUrl: messageDto.mediaUrl || null,
-                    conversationId,
+                    recipientId, sender: req.user, content: message.content,
+                    mediaUrl: message.mediaUrl || null, conversationId,
                 }).catch((err) => console.error("[FCM] REST chat push error:", err));
             }
         }
 
-        return res.status(httpStatus.CREATED).json({
-            success: true,
-            message: messageDto,
+        return res.status(duplicate ? httpStatus.OK : httpStatus.CREATED).json({
+            success: true, message, ...(duplicate ? { duplicate: true } : {}),
         });
     } catch (e) {
-        // Catch duplicate key error if concurrent retry
-        if (e.code === 11000 && sanitizedTempId) {
-            const existing = await Message.findOne({
-                conversation: conversationId,
-                sender: req.user._id,
-                clientTempId: sanitizedTempId,
-            }).populate({ path: "sender", select: "name photos" });
-
-            if (existing) {
-                return res.status(httpStatus.OK).json({
-                    success: true,
-                    message: toMessageDto(existing),
-                    duplicate: true,
-                });
-            }
-        }
-
         console.error("Send message error:", e);
-        return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
-            success: false,
-            message: "Failed to send message",
-        });
+        return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({ success: false, message: "Failed to send message" });
     }
 };
 
