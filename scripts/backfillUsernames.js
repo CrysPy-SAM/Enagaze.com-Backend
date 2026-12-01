@@ -1,84 +1,86 @@
 import dotenv from "dotenv";
-import path from "path";
-import { fileURLToPath } from "url";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import mongoose from "mongoose";
 import { User } from "../src/models/user.model.js";
 import { getMongoConnectionOptions } from "../src/config/database.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-dotenv.config({ path: path.join(__dirname, "../.env") });
+const filename = fileURLToPath(import.meta.url);
+const legacyFields = [
+    { normalizedUsername: null },
+    { normalizedUsername: "" },
+    { usernameSetupCompleted: null },
+    { usernameLastChangedAt: { $exists: false } },
+];
 
-/**
- * Migration & Backfill Strategy for Existing Users:
- * 1. Backfills `normalizedUsername` with lowercased, trimmed `username`.
- * 2. Backfills `usernameSetupCompleted: true` for existing accounts (so existing users are never locked into onboarding).
- * 3. Backfills `usernameLastChangedAt: null` (so existing users are not blocked by a 14-day cooldown on their first edit).
- */
-export async function backfillLegacyUsers({ logger = console } = {}) {
-    logger.log("🔍 Scanning for legacy users requiring username normalization and backfill...");
+async function updateLegacyUser(user, logger) {
+    const filter = { _id: user._id, username: user.username ?? null };
+    const changes = {};
+    if (!user.normalizedUsername && typeof user.username === "string" && user.username.trim()) {
+        filter.normalizedUsername = user.normalizedUsername ?? null;
+        changes.normalizedUsername = user.username.trim().toLowerCase();
+    }
+    if (user.usernameSetupCompleted == null) {
+        filter.usernameSetupCompleted = null;
+        changes.usernameSetupCompleted = true;
+    }
+    if (user.usernameLastChangedAt === undefined) {
+        filter.usernameLastChangedAt = { $exists: false };
+        changes.usernameLastChangedAt = null;
+    }
+    if (!Object.keys(changes).length) return 0;
 
-    const usersToUpdate = await User.find({
-        $or: [
-            { normalizedUsername: { $exists: false } },
-            { normalizedUsername: null },
-            { usernameSetupCompleted: { $exists: false } },
-        ]
-    }).select("_id username normalizedUsername usernameSetupCompleted usernameLastChangedAt");
-
-    logger.log(`Found ${usersToUpdate.length} user records to backfill.`);
-
-    let updatedCount = 0;
-    for (const user of usersToUpdate) {
-        let candidate = null;
-        if (!user.normalizedUsername && user.username) {
-            candidate = user.username.trim().toLowerCase();
-            // Pre-flight collision check before saving normalized username
-            const collision = await User.findOne({ normalizedUsername: candidate, _id: { $ne: user._id } }).select("_id").lean();
-            if (collision) {
-                candidate = `${candidate.slice(0, 14)}_${user._id.toString().slice(-4)}`;
-                logger.warn(`⚠️ Normalized collision for user ${user._id} (${user.username}). Assigned resolved handle: ${candidate}`);
-            }
-            user.normalizedUsername = candidate;
-        }
-        const updateDoc = {};
-        if (candidate) {
-            updateDoc.normalizedUsername = candidate;
-        }
-        if (user.usernameSetupCompleted === undefined || user.usernameSetupCompleted === null) {
-            updateDoc.usernameSetupCompleted = true;
-        }
-        if (user.usernameLastChangedAt === undefined) {
-            updateDoc.usernameLastChangedAt = null;
-        }
-
-        if (Object.keys(updateDoc).length > 0) {
-            await User.updateOne({ _id: user._id }, { $set: updateDoc });
-            updatedCount++;
+    // Use the raw snapshot as a compare condition. Mongoose setters could trim
+    // a legacy username before matching it, and defaults could hide missing fields.
+    const write = async () => (await User.collection.updateOne(filter, { $set: changes })).modifiedCount;
+    try {
+        return await write();
+    } catch (error) {
+        if (error.code !== 11000 || !changes.normalizedUsername) throw error;
+        changes.normalizedUsername = `${changes.normalizedUsername.slice(0, 14)}_${String(user._id).slice(-4)}`;
+        try {
+            return await write();
+        } catch (fallbackError) {
+            if (fallbackError.code !== 11000) throw fallbackError;
+            logger.warn(`Unresolved normalized username collision for user ${user._id}; left unchanged.`);
+            return 0;
         }
     }
+}
 
-    logger.log(`✅ Backfill complete. Successfully updated ${updatedCount} user documents.`);
+export async function backfillLegacyUsers({ logger = console, batchSize = 100 } = {}) {
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 500) {
+        throw new Error("Username migration batch size must be an integer from 1 to 500.");
+    }
+
+    let after;
+    let updatedCount = 0;
+    while (true) {
+        const batch = await User.find({ $or: legacyFields, ...(after ? { _id: { $gt: after } } : {}) })
+            .select("_id username normalizedUsername usernameSetupCompleted usernameLastChangedAt")
+            .sort({ _id: 1 }).limit(batchSize).lean();
+        if (!batch.length) break;
+
+        for (const user of batch) updatedCount += await updateLegacyUser(user, logger);
+        after = batch.at(-1)._id;
+    }
+
+    logger.log(`Username backfill completed. Updated ${updatedCount} user documents.`);
     return updatedCount;
 }
 
-// Direct CLI execution
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-    const mongoUri = process.env.MONGO_URI;
-    if (!mongoUri) {
-        console.error("MONGO_URI environment variable is missing.");
-        process.exit(1);
+if (process.argv[1] && path.resolve(process.argv[1]) === filename) {
+    dotenv.config({ path: path.join(path.dirname(filename), "../.env"), quiet: true });
+    try {
+        if (!process.env.MONGO_URI?.trim()) throw new Error("Missing MongoDB configuration");
+        await mongoose.connect(process.env.MONGO_URI, getMongoConnectionOptions());
+        // Ensure model index initialization has settled before collision-sensitive writes.
+        await User.init();
+        await backfillLegacyUsers();
+    } catch {
+        console.error("Username migration failed. Check MongoDB configuration and retry the command.");
+        process.exitCode = 1;
+    } finally {
+        await mongoose.disconnect();
     }
-
-    mongoose.connect(mongoUri, getMongoConnectionOptions())
-        .then(() => backfillLegacyUsers())
-        .then(() => {
-            console.log("Migration finished successfully.");
-            process.exit(0);
-        })
-        .catch((err) => {
-            console.error("Migration error:", err);
-            process.exit(1);
-        });
 }
-
