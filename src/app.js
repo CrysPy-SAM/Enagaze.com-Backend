@@ -20,7 +20,6 @@ import webrtcRoutes from "./routes/webrtc.routes.js";
 import notificationRoutes from "./routes/notification.routes.js";
 import callRoutes from "./routes/call.routes.js";
 import { getAppVersionManifest } from "./services/appVersion.service.js";
-import { backfillLegacyUsers } from "../scripts/backfillUsernames.js";
 import { validateJwtConfig } from "./config/jwt.js";
 import { getMongoConnectionOptions } from "./config/database.js";
 import {
@@ -63,6 +62,7 @@ import {
   initQueueService,
   closeQueueService,
   getQueueServiceStatus,
+  getMediaCleanupWorkerStatus,
 } from "./services/queue.service.js";
 import { corsOptions } from "./config/cors.js";
 import { globalApiLimiter } from "./middlewares/rateLimiter.middleware.js";
@@ -134,11 +134,15 @@ app.get("/api/v1/health/live", (req, res) => {
   });
 });
 
-// Readiness check handler: confirms application dependencies (MongoDB, Redis, Socket.IO adapter if enabled) are ready to serve traffic
+const requiresSharedRedis = () =>
+  isPresenceRedisEnabled() ||
+  isMatchmakingRedisEnabled() || isRateLimitRedisEnabled();
+
+// Queue connectivity is optional because photo cleanup has a durable MongoDB sweep.
 const handleReadinessCheck = (req, res) => {
   const isDbConnected = mongoose.connection.readyState === 1;
   const redisStatus = getRedisStatus();
-  const isRedisReady = !redisStatus.enabled || redisStatus.ready;
+  const isRedisReady = !requiresSharedRedis() || redisStatus.ready;
   const adapterStatus = getSocketRedisAdapterStatus();
   const isAdapterReady = !adapterStatus.enabled || adapterStatus.ready;
   const presenceStatus = getPresenceStatus();
@@ -148,8 +152,7 @@ const handleReadinessCheck = (req, res) => {
   const rateLimitStatus = getRateLimitRedisStatus();
   const isRateLimitReady = !rateLimitStatus.enabled || rateLimitStatus.ready;
   const queueStatus = getQueueServiceStatus();
-  const isQueueReady = !queueStatus.enabled || queueStatus.ready;
-  const isReady = isDbConnected && isRedisReady && isAdapterReady && isPresenceReady && isMatchmakingReady && isRateLimitReady && isQueueReady && !isShuttingDown;
+  const isReady = isDbConnected && isRedisReady && isAdapterReady && isPresenceReady && isMatchmakingReady && isRateLimitReady && !isShuttingDown;
   const statusCode = isReady ? 200 : 503;
 
   const payload = {
@@ -182,6 +185,7 @@ const handleReadinessCheck = (req, res) => {
 
   if (queueStatus.enabled) {
     payload.bullmq = queueStatus.ready ? "connected" : "disconnected";
+    payload.bullmqWorker = "see_worker_probe";
   }
 
   res.status(statusCode).json(payload);
@@ -192,6 +196,11 @@ app.get("/readyz", handleReadinessCheck);
 app.get("/api/v1/health", handleReadinessCheck);
 app.get("/api/v1/health/ready", handleReadinessCheck);
 app.get("/api/v1/health/readyz", handleReadinessCheck);
+app.get("/api/v1/health/worker", async (_req, res) => {
+  const status = await getMediaCleanupWorkerStatus();
+  const available = status.worker === "connected" || status.worker === "disabled";
+  res.status(available ? 200 : 503).json(status);
+});
 
 // Drain middleware: reject incoming application traffic with 503 during graceful shutdown
 app.use((req, res, next) => {
@@ -345,8 +354,9 @@ const start = async ({ exitOnError = true } = {}) => {
   if (isRedisEnabled()) {
     try {
       validateRedisConfig();
-      redisClient = await initRedisClient();
-      console.log("✅ Redis connection established.");
+      const required = requiresSharedRedis();
+      redisClient = await initRedisClient({ waitForReady: required });
+      console.log(required ? "Redis connection established." : "Optional Redis connection started.");
     } catch (redisErr) {
       console.error(`❌ Fatal Redis Startup Error: ${redisErr.message}`);
       try {
@@ -476,43 +486,6 @@ const start = async ({ exitOnError = true } = {}) => {
     }
   }
 
-  // Initialize BullMQ queue producers if enabled
-  if (isBullMQEnabled()) {
-    try {
-      validateBullMQConfig();
-      await initQueueService();
-      console.log("✅ BullMQ background queue producers initialized.");
-    } catch (queueErr) {
-      console.error(`❌ Fatal BullMQ Startup Error: ${queueErr.message}`);
-      try {
-        await closeQueueService();
-      } catch (_) {}
-      try {
-        await closeRateLimitRedisService();
-      } catch (_) {}
-      try {
-        await closeMatchmakingRedisService();
-      } catch (_) {}
-      try {
-        await closePresenceService({ timeoutMs: 2000 });
-      } catch (_) {}
-      if (socketAdapterClients) {
-        try {
-          await closeSocketRedisAdapter({ timeoutMs: 2000 });
-        } catch (_) {}
-      }
-      if (redisClient) {
-        try {
-          await closeRedisClient({ timeoutMs: 2000 });
-        } catch (_) {}
-      }
-      if (exitOnError) {
-        process.exit(1);
-      }
-      throw queueErr;
-    }
-  }
-
   if (!process.env.MONGO_URI || !process.env.MONGO_URI.trim()) {
     const errorMsg = "Fatal Startup Error: MONGO_URI environment variable is required to start the server.";
     console.error(`❌ ${errorMsg}`);
@@ -559,9 +532,6 @@ const start = async ({ exitOnError = true } = {}) => {
   try {
     connectionDb = await mongoose.connect(process.env.MONGO_URI, mongoOptions);
     console.log(`✅ MONGO Connected DB Host: ${connectionDb.connection.host}`);
-    if (process.env.NODE_ENV !== "test" && mongoose.connection.readyState === 1) {
-      backfillLegacyUsers().catch((err) => console.warn("Legacy user backfill notice:", err.message));
-    }
   } catch (dbErr) {
     const safeMsg = formatSafeDatabaseError(dbErr);
     console.error(`❌ Fatal MongoDB Startup Connection Error: ${safeMsg}`);
@@ -590,6 +560,14 @@ const start = async ({ exitOnError = true } = {}) => {
         resolve();
       });
     });
+
+    if (isBullMQEnabled()) {
+      try {
+        await initQueueService();
+      } catch {
+        console.warn("BullMQ producer unavailable. Photo cleanup will use the MongoDB sweep.");
+      }
+    }
 
     if (process.env.NODE_ENV !== "test") {
       stopPhotoCleanupSweep = startPhotoCleanupSweep(getStorageAdapter);
