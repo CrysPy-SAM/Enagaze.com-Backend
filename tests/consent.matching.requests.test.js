@@ -645,7 +645,7 @@ describe("Prompt 10: Consent-Based Match Requests, Connections, Chat & Video Cal
             });
 
             assert.equal(signalAck.success, false);
-            assert.equal(signalAck.code, "CALL_UNAUTHORIZED");
+            assert.equal(signalAck.code, "CALL_NOT_FOUND");
 
             clientA.disconnect();
         });
@@ -784,7 +784,8 @@ describe("Prompt 10: Consent-Based Match Requests, Connections, Chat & Video Cal
             assert.ok(incomingCallData);
             assert.equal(incomingCallData.caller._id, mockUserA._id.toString());
 
-            // Callee joins and signals
+            // Callee accepts and joins before signaling
+            assert.equal((await clientB.timeout(2000).emitWithAck("call:accept", { callId: callAck.callId })).success, true);
             const joinCallAck = await new Promise((res) => {
                 clientB.emit("call:join", { callId: callAck.callId, targetUserId: mockUserA._id.toString() }, res);
             });
