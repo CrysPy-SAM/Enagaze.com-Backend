@@ -91,7 +91,7 @@ export const removePhoto = async (req, res) => {
             ...result,
         });
     } catch (err) {
-        return res.status(httpStatus.BAD_REQUEST).json({
+        return res.status(err.statusCode || httpStatus.BAD_REQUEST).json({
             success: false,
             message: err.message || "Failed to delete profile photo",
         });
