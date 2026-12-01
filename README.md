@@ -1,5 +1,7 @@
 # Engaze.com — Backend API & Real-Time Signaling Server
 
+See the [canonical system architecture](CORE_SYSTEM_ARCHITECTURE.md) for runtime boundaries and replica limits.
+
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D18.0.0-brightgreen.svg)](https://nodejs.org/)
 [![Express](https://img.shields.io/badge/express-4.18.2-blue.svg)](https://expressjs.com/)
 [![MongoDB](https://img.shields.io/badge/database-MongoDB%20%2F%20Mongoose-green.svg)](https://mongoosejs.com/)
@@ -200,7 +202,7 @@ Defined in [`package.json`](file:///d:/code/Engaze.com/backend/package.json):
 | :--- | :--- | :--- |
 | `npm run dev` | `nodemon src/app.js` | Runs server with auto-restart on file modifications. |
 | `npm start` | `node src/app.js` | Standard production entry point (used by Render). |
-| `npm run prod` | `pm2 src/app.js` | Starts server with PM2 process manager (requires PM2 installed globally or in environment). |
+| `npm run prod` | `npm start` | Compatibility alias for the Node API entry point. |
 
 ---
 
