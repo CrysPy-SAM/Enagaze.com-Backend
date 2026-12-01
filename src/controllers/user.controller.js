@@ -13,6 +13,8 @@ import { validatePublicPhotoUrl } from "../services/imageValidation.service.js";
 import { validateUsername, normalizeUsername, generateUsernameSuggestions } from "../utils/usernameValidator.js";
 
 // Helper: Generate JWT token
+import { extractPhotoKey, preparePhotoMutation, savePhotoMutation } from "../services/photoCleanup.service.js";
+
 const generateToken = (user) => {
     return jwt.sign(
         { id: user._id, username: user.username },
@@ -360,7 +362,16 @@ const updateMyProfile = async (req, res) => {
                 validPhotos.push(url);
             }
 
-            user.photos = validPhotos;
+            const currentKeys = new Set((user.photos || []).map(extractPhotoKey));
+            if (validPhotos.some((url) => {
+                const key = extractPhotoKey(url);
+                return key && !currentKeys.has(key);
+            })) {
+                return res.status(httpStatus.BAD_REQUEST).json({
+                    success: false, message: "Use photo upload confirmation to attach a new stored photo.",
+                });
+            }
+            preparePhotoMutation(user, validPhotos);
         }
 
         // Validate Interests
@@ -467,7 +478,8 @@ const updateMyProfile = async (req, res) => {
         const completion = evaluateProfileCompleteness(user);
         user.isProfileComplete = completion.isComplete;
 
-        await user.save();
+        if (updates.photos !== undefined) await savePhotoMutation(user);
+        else await user.save();
 
         return res.status(httpStatus.OK).json({
             success: true,
@@ -476,7 +488,7 @@ const updateMyProfile = async (req, res) => {
         });
     } catch (e) {
         console.error("Update profile error:", e);
-        return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+        return res.status(e.statusCode || httpStatus.INTERNAL_SERVER_ERROR).json({
             success: false,
             message: "Failed to update profile. Please try again."
         });
@@ -545,7 +557,7 @@ const googleLogin = async (req, res) => {
         const googleId = payload.sub;
         const email = payload.email ? payload.email.toLowerCase().trim() : null;
         const name = payload.name || payload.given_name || "Google User";
-        const picture = payload.picture || null;
+        const picture = extractPhotoKey(payload.picture) ? null : payload.picture || null;
 
         // 1. Check if user already exists with this verified googleId
         let user = await User.findOne({ googleId });
@@ -575,8 +587,8 @@ const googleLogin = async (req, res) => {
 
             const token = generateToken(user);
             if ((!user.photos || user.photos.length === 0) && picture) {
-                user.photos = [picture];
-                await user.save();
+                preparePhotoMutation(user, [picture]);
+                await savePhotoMutation(user);
             }
 
             const requiresUsernameSetup = user.usernameSetupCompleted === false;
