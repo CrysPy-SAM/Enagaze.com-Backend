@@ -88,6 +88,18 @@ processes. Expect active calls to end during a restart. Keep the API replica
 count at one until shared session state and a two-replica call test are in place.
 The optional BullMQ worker is a separate process and does not host calls.
 
+### 2.4 Explicit legacy username migration
+
+Before deploying to a database with unmigrated users, take the usual database
+backup, verify the unique sparse `normalizedUsername` index, and run
+`npm run migrate:usernames` once from the backend with the target Mongo URI.
+Use one operator-run job per target. Review its exit status and unresolved
+collision warnings before proceeding with the API rollout. The command uses
+bounded pages and can be rerun after interruption. Conditional writes preserve
+concurrent edits and leave already migrated records alone. The API no longer
+runs the backfill on startup. Legacy exact-username login and schema defaults
+remain available during rollout.
+
 ## 3. Environment Variables Reference
 
 ### 3.1 Live API Web Service (Current Production)
@@ -98,7 +110,7 @@ The optional BullMQ worker is a separate process and does not host calls.
 | `PORT` | Auto | Injected automatically by Render (do not override). |
 | `MONGO_URI` | Yes | MongoDB Atlas connection string (`mongodb+srv://...`). |
 | `JWT_SECRET` | Yes | Minimum 32-character high-entropy secret. Fails closed on startup if missing. |
-| `JWT_EXPIRES_IN` | Yes | Standard session token lifespan (e.g. `7d`). |
+| `JWT_EXPIRES_IN` | No | Defaults to `7d` when unset or blank. Whole-number durations from `1s` to `30d` use `s`, `m`, `h`, `d`, or `w`. Invalid values fail startup. |
 | `CLIENT_URL` | Yes | Primary frontend URL: `https://www.engaze.date`. |
 | `ALLOWED_ORIGINS` | Optional | Additional origins (e.g. `https://engaze-com.vercel.app,https://engaze.date`). |
 | `STORAGE_PROVIDER` | Yes | `s3` for AWS S3 photo storage. |
@@ -209,7 +221,9 @@ From the Render Web Service Shell (or via `/api/v1/health` probe):
 
 ### Step 4: Enable BullMQ on the API Web Service
 1. On the Web Service, add `BULLMQ_ENABLED=true`.
-2. Deploy and check `/api/v1/health`: verify `"bullmq": "connected"` appears in the payload.
+2. Check `/api/v1/health` for the producer status and
+   `/api/v1/health/worker` for the queue's registered worker count.
+   Verify worker logs and successful cleanup jobs for evidence of progress.
 
 ---
 
@@ -234,6 +248,16 @@ curl -i https://enagaze-com-backend.onrender.com/api/v1/health
 
 # Expected: HTTP 200 OK, {"status":"healthy","ready":true,"database":"connected",...}
 ```
+
+Configure Render's web service health check to use `/readyz`. The aliases
+`/api/v1/health`, `/api/v1/health/ready` and `/api/v1/health/readyz` report
+the same readiness. `/health` and `/livez` are process probes.
+
+Readiness requires MongoDB and any configured shared Redis features (Socket.IO
+adapter, Redis presence, matchmaking and distributed rate limiting). Core
+Redis with no shared consumer and BullMQ are optional and exposed as separate
+status fields. If the worker probe cannot inspect Redis client registrations,
+it reports `unknown`. Keep the worker probe out of API readiness.
 
 ### 6.3 Authentication Smoke Test
 - [ ] Log in with an existing user account or register a test account on `https://www.engaze.date`.
@@ -275,7 +299,7 @@ Since dashboard settings cannot be programmatically verified without credentials
 ### Render Dashboard Checklist:
 - [ ] **Instance Plan**: Check whether `Enagaze.com-Backend-1` is on the **Free** tier or a paid plan (Starter/Standard).
 - [ ] **Node.js Version**: Confirm the active Node version in Render build settings or via `NODE_VERSION` environment variable.
-- [ ] **Health Check Path**: Confirm whether Health Check Path is set in Render service settings (recommended: `/api/v1/health` or `/health`).
+- [ ] **Health Check Path**: Confirm whether Health Check Path is set in Render service settings (use `/readyz` or its equivalent `/api/v1/health`).
 - [ ] **Auto-Deploy**: Check whether **Auto-Deploy** is enabled for pushes to the `main` branch.
 
 ### Vercel Dashboard Checklist:
