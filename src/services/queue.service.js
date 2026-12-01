@@ -98,6 +98,9 @@ export const initQueueService = async ({ redisClient } = {}) => {
  */
 export const closeQueueService = async () => {
     isServiceReady = false;
+    if (producerClient && !clientOverride && producerClient.status !== "ready") {
+        producerClient.disconnect();
+    }
     const closePromises = [];
 
     for (const [name, queue] of queues.entries()) {
@@ -136,7 +139,7 @@ export const getQueueServiceStatus = () => {
     const client = clientOverride || producerClient;
     const isClientReady = Boolean(
         client &&
-        (client.status === "ready" || client.status === "connect" || !client.status)
+        client.status === "ready"
     );
     const ready = isServiceReady && isClientReady;
 
@@ -147,6 +150,31 @@ export const getQueueServiceStatus = () => {
         queues: Array.from(queues.keys()),
     };
 };
+
+// Worker connections are observable independently from producer connectivity.
+export async function getMediaCleanupWorkerStatus() {
+    const producer = getQueueServiceStatus();
+    if (!producer.enabled) return { producer: "disabled", worker: "disabled" };
+    if (!producer.ready) return { producer: "disconnected", worker: "unknown" };
+
+    let timer;
+    try {
+        const workers = await Promise.race([
+            getQueue(QUEUE_NAMES.MEDIA_CLEANUP).getWorkers(),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("Worker probe timed out")), 1500);
+            }),
+        ]);
+        // BullMQ may return a placeholder when Redis lacks CLIENT LIST support.
+        if (workers.some((worker) => !worker.id)) return { producer: "connected", worker: "unknown" };
+        const workerCount = workers.length;
+        return { producer: "connected", worker: workerCount ? "connected" : "absent", workerCount };
+    } catch {
+        return { producer: "connected", worker: "unknown" };
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 /**
  * Retrieves an initialized Queue instance by name.
@@ -211,6 +239,9 @@ export const enqueueMediaCleanup = async ({ key, userId }, jobOptions = {}) => {
     }
 
     try {
+        if (producerClient && producerClient.status !== "ready") {
+            throw new Error("BullMQ producer is not connected");
+        }
         const queue = getQueue(QUEUE_NAMES.MEDIA_CLEANUP);
         const jobId = generateMediaCleanupJobId(key, userId);
 
