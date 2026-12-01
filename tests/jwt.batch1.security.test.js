@@ -2,6 +2,7 @@ import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
 import jwt from "jsonwebtoken";
+import { OAuth2Client } from "google-auth-library";
 import bcrypt from "bcryptjs";
 import express from "express";
 import { createServer } from "http";
@@ -94,15 +95,20 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
     describe("2. Auth Endpoints: Token Generation & Non-Persistence", () => {
         let originalFindOne;
         let originalSave;
+        let originalExpiry;
 
         beforeEach(() => {
             originalFindOne = User.findOne;
             originalSave = User.prototype.save;
+            originalExpiry = process.env.JWT_EXPIRES_IN;
+            process.env.JWT_EXPIRES_IN = "2h";
         });
 
         afterEach(() => {
             User.findOne = originalFindOne;
             User.prototype.save = originalSave;
+            if (originalExpiry === undefined) delete process.env.JWT_EXPIRES_IN;
+            else process.env.JWT_EXPIRES_IN = originalExpiry;
         });
 
         it("POST /login returns valid token, returns user without token, and does NOT save token to DB", async () => {
@@ -143,6 +149,7 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             const decoded = jwt.verify(res.body.token, getJwtSecret());
             assert.equal(decoded.id, mockUser._id.toString());
             assert.equal(decoded.username, "test_login");
+            assert.equal(decoded.exp - decoded.iat, 7200);
 
             // Verify user object in response does NOT leak token
             assert.equal(res.body.user.token, undefined, "user object must not have token");
@@ -178,6 +185,7 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             // Verify token in payload
             const decoded = jwt.verify(res.body.token, getJwtSecret());
             assert.equal(decoded.username, "new_reg_user");
+            assert.equal(decoded.exp - decoded.iat, 7200);
 
             // Verify response user has no token
             assert.equal(res.body.user.token, undefined);
@@ -185,6 +193,31 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             // Verify database saved document had NO token field
             assert.ok(savedUserDoc, "User must have been saved");
             assert.equal(savedUserDoc.token, undefined, "Saved user doc must not have token");
+        });
+
+        it("applies configured expiry to Google signup and returning-user login", async (t) => {
+            const googleId = "isolated-google-fixture";
+            const idToken = "mock-google-id-token";
+            t.mock.method(OAuth2Client.prototype, "verifyIdToken", async (options) => {
+                assert.equal(options.idToken, idToken);
+                return { getPayload: () => ({ sub: googleId, name: "Fixture Google User" }) };
+            });
+            let storedUser;
+            User.findOne = async ({ googleId: subject }) => subject === googleId ? storedUser : null;
+            User.prototype.save = async function () {
+                storedUser = this;
+                return this;
+            };
+
+            for (const expectedStatus of [201, 200]) {
+                const res = await request(app).post("/api/v1/users/google-login").send({ idToken });
+                assert.equal(res.status, expectedStatus);
+                assert.equal(res.body.success, true);
+                assert.equal(res.body.requiresUsernameSetup, true);
+                const decoded = jwt.verify(res.body.token, getJwtSecret());
+                assert.equal(decoded.id, String(storedUser._id));
+                assert.equal(decoded.exp - decoded.iat, 7200);
+            }
         });
     });
 
