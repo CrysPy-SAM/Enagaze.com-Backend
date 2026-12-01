@@ -33,6 +33,7 @@ export const DEFAULT_REDIS_CLIENT_OPTIONS = {
  *
  * @param {Object} [options]
  * @param {Object} [options.env=process.env]
+ * @param {boolean} [options.waitForReady=true] - Gate startup on initial connection.
  * @param {Function} [options.clientFactory] - Optional factory function for testing/injection
  * @returns {Promise<Redis|null>}
  */
@@ -71,7 +72,13 @@ export async function initRedisClient(options = {}) {
 
         // Await connection readiness before accepting traffic
         if (typeof client.connect === "function") {
-            await client.connect();
+            const connection = client.connect();
+            if (options.waitForReady !== false) {
+                await connection;
+            } else {
+                // ioredis reconnects with retryStrategy after the first attempt fails.
+                connection.catch(() => {});
+            }
         }
 
         sharedClient = client;
