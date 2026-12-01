@@ -18,7 +18,14 @@ import { getJwtSecret } from "../config/jwt.js";
 import { isBullMQEnabled } from "../config/redis.js";
 import { enqueueMediaCleanup } from "./queue.service.js";
 
-const UPLOAD_TOKEN_TTL_SECONDS = 300; // 5 minutes
+import {
+    PHOTO_UPLOAD_TTL_SECONDS as UPLOAD_TOKEN_TTL_SECONDS,
+    extractPhotoKey,
+    ownsPhotoKey,
+    preparePhotoMutation,
+    retainRejectedUpload,
+    savePhotoMutation,
+} from "./photoCleanup.service.js";
 
 /**
  * In-memory buffer cache for Dev/Mock storage provider.
@@ -560,6 +567,7 @@ export class S3StorageAdapter {
             const res = await this.fetchFn(signed.url, {
                 method: "DELETE",
                 headers: signed.headers,
+                signal: AbortSignal.timeout(10_000),
             });
 
             return res.status === 204 || res.status === 200 || res.status === 404;
@@ -637,33 +645,21 @@ export async function requestPhotoUploadAuthorization(user, payload) {
     return adapter.createPresignedUpload(user, key, contentType, MAX_PHOTO_BYTES, targetIndex);
 }
 
-/**
- * Safely dispatches media cleanup for an orphaned or replaced photo.
- * When BullMQ is enabled, dispatches to the background worker queue with retries.
- * When BullMQ is disabled or queue fails, executes inline adapter deletion.
- *
- * @param {Object} params
- * @param {string} params.key
- * @param {string} params.userId
- * @param {Object} params.adapter
- */
-export async function dispatchMediaCleanup({ key, userId, adapter }) {
-    if (isBullMQEnabled()) {
-        try {
-            await enqueueMediaCleanup({ key, userId });
-            return;
-        } catch (enqueueErr) {
-            console.warn("BullMQ enqueue failed; falling back to inline deletion:", enqueueErr?.message);
-        }
-    }
-    // Fallback or disabled path: delete inline
+// MongoDB already holds the intent. BullMQ is an optional accelerator.
+export async function dispatchMediaCleanup({ key, userId }) {
+    if (!ownsPhotoKey(key, userId) || !isBullMQEnabled()) return;
     try {
-        const effectiveAdapter = adapter || getStorageAdapter();
-        if (effectiveAdapter && typeof effectiveAdapter.deleteObject === "function") {
-            await effectiveAdapter.deleteObject(key);
-        }
-    } catch (cleanupErr) {
-        console.warn("Non-fatal storage object cleanup error:", cleanupErr?.message);
+        await enqueueMediaCleanup({ key, userId }, { delay: UPLOAD_TOKEN_TTL_SECONDS * 1000 });
+    } catch {
+        console.warn("Photo cleanup queue unavailable; durable intent remains scheduled");
+    }
+}
+
+async function scheduleRejectedUpload(key, userId) {
+    try {
+        await retainRejectedUpload(key, userId);
+    } catch {
+        console.warn("Could not record rejected photo upload cleanup");
     }
 }
 
@@ -682,6 +678,11 @@ export async function confirmPhotoUpload(userId, payload) {
 
     // 1. Verify token claims and ownership
     const tokenClaims = verifyUploadToken(uploadToken, userId, key);
+    if (!ownsPhotoKey(key, userId)) {
+        const error = new Error("Invalid profile photo object key");
+        error.statusCode = 400;
+        throw error;
+    }
 
     // If token was bound to a specific targetIndex, ensure caller matches
     if (tokenClaims.targetIndex !== undefined && targetIndex !== undefined && Number(tokenClaims.targetIndex) !== Number(targetIndex)) {
@@ -713,22 +714,14 @@ export async function confirmPhotoUpload(userId, payload) {
         if (meta) {
             if (meta.size && meta.size > (tokenClaims.maxSizeBytes || MAX_PHOTO_BYTES)) {
                 // Delete oversized object from storage to free up space and prevent unverified files
-                try {
-                    await adapter.deleteObject(key);
-                } catch (cleanupErr) {
-                    console.warn("Non-fatal cleanup error for oversized object:", cleanupErr?.message);
-                }
+                await scheduleRejectedUpload(key, userId);
                 const error = new Error(`Uploaded file size (${meta.size} bytes) exceeds maximum allowed limit of ${Math.round((tokenClaims.maxSizeBytes || MAX_PHOTO_BYTES) / (1024 * 1024))}MB`);
                 error.statusCode = 400;
                 throw error;
             }
             if (meta.contentType && tokenClaims.expectedMime && meta.contentType !== tokenClaims.expectedMime) {
                 // Delete mismatched content-type object from storage
-                try {
-                    await adapter.deleteObject(key);
-                } catch (cleanupErr) {
-                    console.warn("Non-fatal cleanup error for mismatched content-type object:", cleanupErr?.message);
-                }
+                await scheduleRejectedUpload(key, userId);
                 const error = new Error(`Uploaded object content type (${meta.contentType}) does not match authorized content type (${tokenClaims.expectedMime})`);
                 error.statusCode = 400;
                 throw error;
@@ -747,11 +740,7 @@ export async function confirmPhotoUpload(userId, payload) {
                 });
 
                 if (!validation.valid) {
-                    try {
-                        await adapter.deleteObject(key);
-                    } catch (cleanupErr) {
-                        console.warn("Non-fatal cleanup error for invalid image buffer:", cleanupErr?.message);
-                    }
+                    await scheduleRejectedUpload(key, userId);
                     const error = new Error(`Uploaded file is not a valid image: ${validation.error}`);
                     error.statusCode = 400;
                     throw error;
@@ -762,11 +751,7 @@ export async function confirmPhotoUpload(userId, payload) {
                 if (sanitizedBuffer && !sanitizedBuffer.equals(storedObj.buffer) && typeof adapter.putObject === "function") {
                     const putOk = await adapter.putObject(key, sanitizedBuffer, validation.mimeType);
                     if (!putOk) {
-                        try {
-                            await adapter.deleteObject(key);
-                        } catch (cleanupErr) {
-                            console.warn("Non-fatal cleanup error after putObject failure:", cleanupErr?.message);
-                        }
+                        await scheduleRejectedUpload(key, userId);
                         const error = new Error("Failed to sanitize and store profile image.");
                         error.statusCode = 500;
                         throw error;
@@ -814,60 +799,25 @@ export async function confirmPhotoUpload(userId, payload) {
         throw new Error(`Validated URL rejected: ${urlValidation.error}`);
     }
 
-    // Capture existing photos array for safe rollback on persistence error
-    const previousPhotos = Array.isArray(user.photos) ? [...user.photos] : [];
-    const effectiveTargetIndex = targetIndex !== undefined ? Number(targetIndex) : tokenClaims.targetIndex;
-    const previousPhotoUrl =
-        typeof effectiveTargetIndex === "number" && effectiveTargetIndex >= 0 && effectiveTargetIndex < previousPhotos.length
-            ? previousPhotos[effectiveTargetIndex]
-            : null;
-
-    if (typeof effectiveTargetIndex === "number" && effectiveTargetIndex >= 0 && effectiveTargetIndex < 6) {
-        // Replace existing photo at targetIndex, or pad if within bounds
-        const updated = [...previousPhotos];
-        if (effectiveTargetIndex < updated.length) {
-            updated[effectiveTargetIndex] = publicUrl;
-        } else {
-            updated.push(publicUrl);
-        }
-        user.photos = updated;
+    const photos = [...(user.photos || [])];
+    if (photos.some((photo) => extractPhotoKey(photo) === key)) {
+        return { success: true, publicUrl, photos };
+    }
+    const index = targetIndex !== undefined ? Number(targetIndex) : tokenClaims.targetIndex;
+    if (Number.isInteger(index) && index >= 0 && index < photos.length) {
+        photos[index] = publicUrl;
     } else {
-        // Append new photo
-        if (previousPhotos.length >= 6) {
-            throw new Error("Maximum 6 profile photos allowed");
-        }
-        user.photos = [...previousPhotos, publicUrl];
+        if (photos.length >= 6) throw new Error("Maximum 6 profile photos allowed");
+        photos.push(publicUrl);
     }
 
-    // Save user profile with rollback protection
-    try {
-        await user.save();
-    } catch (saveError) {
-        // Safe rollback: delete the newly uploaded object from storage if database persistence fails
-        try {
-            await adapter.deleteObject(key);
-        } catch (cleanupErr) {
-            console.warn("Non-fatal cleanup error on persistence failure:", cleanupErr?.message);
-        }
-        throw saveError;
-    }
+    // The upload stays available to retry after a failed or ambiguous MongoDB write.
+    // Deleting it here could remove a photo from a commit that succeeded server-side.
+    const removed = preparePhotoMutation(user, photos, { key, expiresAt: tokenClaims.expiresAt });
+    await savePhotoMutation(user);
+    for (const oldKey of removed) await dispatchMediaCleanup({ key: oldKey, userId });
 
-    // On successful replacement, clean up old photo from storage if it belonged to our platform
-    if (previousPhotoUrl && previousPhotoUrl !== publicUrl && previousPhotoUrl.includes("/profile-photos/")) {
-        const keyMatch = previousPhotoUrl.match(/(profile-photos\/[^?]+)/);
-        if (keyMatch) {
-            const oldKey = decodeURIComponent(keyMatch[1]);
-            if (oldKey.startsWith(`profile-photos/${userId}/`)) {
-                await dispatchMediaCleanup({ key: oldKey, userId, adapter });
-            }
-        }
-    }
-
-    return {
-        success: true,
-        publicUrl,
-        photos: user.photos,
-    };
+    return { success: true, publicUrl, photos: user.photos };
 }
 
 /**
@@ -887,30 +837,11 @@ export async function deleteProfilePhoto(userId, photoIndex) {
         throw new Error("Invalid photo index");
     }
 
-    const removedUrl = user.photos[photoIndex];
-    user.photos.splice(photoIndex, 1);
-    await user.save();
+    const photos = [...user.photos];
+    const [removedUrl] = photos.splice(photoIndex, 1);
+    const removed = preparePhotoMutation(user, photos);
+    await savePhotoMutation(user);
+    for (const key of removed) await dispatchMediaCleanup({ key, userId });
 
-    // Trigger cleanup on adapter if the photo was stored on our platform
-    try {
-        if (removedUrl && removedUrl.includes("/profile-photos/")) {
-            const keyMatch = removedUrl.match(/(profile-photos\/[^?]+)/);
-            if (keyMatch) {
-                const key = decodeURIComponent(keyMatch[1]);
-                // Ensure key belongs to current user to prevent deleting another user's photos
-                if (key.startsWith(`profile-photos/${userId}/`)) {
-                    const adapter = getStorageAdapter();
-                    await dispatchMediaCleanup({ key, userId, adapter });
-                }
-            }
-        }
-    } catch (e) {
-        console.warn("Non-fatal storage object cleanup error:", e?.message);
-    }
-
-    return {
-        success: true,
-        photos: user.photos,
-        removedUrl,
-    };
+    return { success: true, photos: user.photos, removedUrl };
 }
