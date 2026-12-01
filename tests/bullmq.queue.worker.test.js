@@ -1,3 +1,4 @@
+import { User } from "../src/models/user.model.js";
 
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -332,10 +333,16 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
 
     describe("5. Media Cleanup Worker Processor (Idempotency & Safety)", () => {
         let deletedKeys = [];
+        let pending;
+        const previousExists = User.exists;
+        const previousUpdateOne = User.updateOne;
         const originalStorageAdapter = getStorageAdapter();
 
         beforeEach(() => {
             deletedKeys = [];
+            pending = true;
+            User.exists = (filter) => ({ read: async () => filter.photos ? false : pending });
+            User.updateOne = async () => { pending = false; };
             setStorageAdapter({
                 deleteObject: async (key) => {
                     deletedKeys.push(key);
@@ -346,22 +353,24 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
 
         afterEach(() => {
             setStorageAdapter(originalStorageAdapter);
+            User.exists = previousExists;
+            User.updateOne = previousUpdateOne;
         });
 
         it("Requirement 18: processMediaCleanupJob validates user path and calls adapter.deleteObject", async () => {
             const fakeJob = {
                 id: "job-1",
                 data: {
-                    key: "profile-photos/user456/photo1.jpg",
-                    userId: "user456",
+                    key: "profile-photos/65cb11111111111111111111/photo1.jpg",
+                    userId: "65cb11111111111111111111",
                 },
                 attemptsMade: 0,
             };
 
             const result = await processMediaCleanupJob(fakeJob);
-            assert.deepEqual(result, { deleted: true, key: "profile-photos/user456/photo1.jpg" });
+            assert.deepEqual(result, { deleted: true, key: "profile-photos/65cb11111111111111111111/photo1.jpg" });
             assert.equal(deletedKeys.length, 1);
-            assert.equal(deletedKeys[0], "profile-photos/user456/photo1.jpg");
+            assert.equal(deletedKeys[0], "profile-photos/65cb11111111111111111111/photo1.jpg");
         });
 
         it("Requirement 19: processMediaCleanupJob aborts if key does not match userId directory", async () => {
@@ -385,14 +394,14 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
             const fakeJob = {
                 id: "job-2",
                 data: {
-                    key: "profile-photos/user456/already_deleted.jpg",
-                    userId: "user456",
+                    key: "profile-photos/65cb11111111111111111111/already_deleted.jpg",
+                    userId: "65cb11111111111111111111",
                 },
                 attemptsMade: 1,
             };
 
             const result = await processMediaCleanupJob(fakeJob);
-            assert.deepEqual(result, { deleted: true, key: "profile-photos/user456/already_deleted.jpg" });
+            assert.deepEqual(result, { deleted: true, key: "profile-photos/65cb11111111111111111111/already_deleted.jpg" });
         });
 
         it("Requirement 21: processMediaCleanupJob re-throws transient error to allow BullMQ retry", async () => {
@@ -405,8 +414,8 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
             const fakeJob = {
                 id: "job-transient",
                 data: {
-                    key: "profile-photos/user456/photo.jpg",
-                    userId: "user456",
+                    key: "profile-photos/65cb11111111111111111111/photo.jpg",
+                    userId: "65cb11111111111111111111",
                 },
                 attemptsMade: 0,
             };
@@ -481,21 +490,20 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
             assert.equal(res.body.bullmq, undefined);
         });
 
-        it("Requirement 27: dispatchMediaCleanup delegates to queue when enabled, falls back inline when disabled", async () => {
+        it("Requirement 27: dispatchMediaCleanup queues only when enabled", async () => {
             let inlineDeleted = [];
             const mockAdapter = {
                 deleteObject: async (k) => inlineDeleted.push(k),
             };
 
-            // Mode 1: Disabled -> deletes inline
+            // Disabled leaves durable processing to the API sweep.
             process.env.BULLMQ_ENABLED = "false";
             await dispatchMediaCleanup({
-                key: "profile-photos/user1/pic1.jpg",
-                userId: "user1",
+                key: "profile-photos/65cb11111111111111111111/pic1.jpg",
+                userId: "65cb11111111111111111111",
                 adapter: mockAdapter,
             });
-            assert.equal(inlineDeleted.length, 1);
-            assert.equal(inlineDeleted[0], "profile-photos/user1/pic1.jpg");
+            assert.equal(inlineDeleted.length, 0);
 
             // Mode 2: Enabled -> enqueues to BullMQ
             process.env.BULLMQ_ENABLED = "true";
@@ -512,17 +520,17 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
             });
 
             await dispatchMediaCleanup({
-                key: "profile-photos/user1/pic2.jpg",
-                userId: "user1",
+                key: "profile-photos/65cb11111111111111111111/pic2.jpg",
+                userId: "65cb11111111111111111111",
                 adapter: mockAdapter,
             });
             assert.equal(enqueuedKeys.length, 1);
-            assert.equal(enqueuedKeys[0], "profile-photos/user1/pic2.jpg");
+            assert.equal(enqueuedKeys[0], "profile-photos/65cb11111111111111111111/pic2.jpg");
             // Inline delete was NOT called for pic2
-            assert.equal(inlineDeleted.length, 1);
+            assert.equal(inlineDeleted.length, 0);
         });
 
-        it("Requirement 27b: dispatchMediaCleanup falls back to inline deletion when queue enqueue throws error", async () => {
+        it("Requirement 27b: dispatchMediaCleanup does not delete inline when dispatch fails", async () => {
             process.env.BULLMQ_ENABLED = "true";
             process.env.REDIS_ENABLED = "true";
             process.env.REDIS_URL = "redis://127.0.0.1:6379";
@@ -542,15 +550,13 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
 
             await assert.doesNotReject(async () => {
                 await dispatchMediaCleanup({
-                    key: "profile-photos/user1/pic3.jpg",
-                    userId: "user1",
+                    key: "profile-photos/65cb11111111111111111111/pic3.jpg",
+                    userId: "65cb11111111111111111111",
                     adapter: mockAdapter,
                 });
             });
 
-            // Inline delete was invoked as reliable fallback
-            assert.equal(fallbackDeleted.length, 1);
-            assert.equal(fallbackDeleted[0], "profile-photos/user1/pic3.jpg");
+            assert.equal(fallbackDeleted.length, 0);
         });
 
         it("Requirement 28: Liveness probe (/health) remains 200 OK independently of BullMQ state", async () => {
