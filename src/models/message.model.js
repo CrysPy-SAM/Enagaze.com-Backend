@@ -24,6 +24,8 @@ const messageSchema = new Schema(
             type: String,
             trim: true,
         },
+        // Present on sends that support claiming dispatch after summary persistence.
+        sendPending: Boolean,
         readBy: [
             {
                 type: Schema.Types.ObjectId,
