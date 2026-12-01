@@ -378,15 +378,15 @@ describe("Phase 3B: Socket.IO Redis Adapter Suite", () => {
             });
             process.env.SOCKET_IO_REDIS_ADAPTER_ENABLED = "true";
 
-            _setClientsForTesting({
-                pubClient: { status: "ready" },
-                subClient: { status: "disconnected" },
-            });
+            const subClient = { status: "disconnected" };
+            _setClientsForTesting({ pubClient: { status: "ready" }, subClient });
 
             const res = await request(app).get("/api/v1/health");
             assert.equal(res.status, 503);
             assert.equal(res.body.socketAdapter, "disconnected");
             assert.equal(res.body.ready, false);
+            subClient.status = "ready";
+            assert.equal((await request(app).get("/readyz")).status, 200);
         });
 
         it("liveness probe (/health) returns 200 independently of adapter state", async () => {
