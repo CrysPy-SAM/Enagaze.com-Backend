@@ -40,6 +40,24 @@ export const normalizeSecret = (val) => {
     return s;
 };
 
+const SECONDS_PER_UNIT = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+const DEFAULT_EXPIRY_SECONDS = 7 * SECONDS_PER_UNIT.d;
+const MAX_EXPIRY_SECONDS = 30 * SECONDS_PER_UNIT.d;
+
+// Read at startup/signing time, after dotenv has loaded any file configuration.
+// Pass numeric seconds to jsonwebtoken to avoid its unitless-string milliseconds behavior.
+export const getJwtExpirySeconds = () => {
+    const value = process.env.JWT_EXPIRES_IN?.trim();
+    if (!value) return DEFAULT_EXPIRY_SECONDS;
+
+    const duration = /^(\d+)\s*([smhdw])$/i.exec(value);
+    const seconds = duration && Number(duration[1]) * SECONDS_PER_UNIT[duration[2].toLowerCase()];
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > MAX_EXPIRY_SECONDS) {
+        throw new Error("JWT_EXPIRES_IN must be a whole-number duration from 1s through 30d using s, m, h, d, or w.");
+    }
+    return seconds;
+};
+
 /**
  * Validates JWT configuration at server bootstrap or in test suites.
  * In production: terminates the process (or throws) if JWT_SECRET is missing, too short, or an insecure placeholder.
@@ -81,6 +99,14 @@ export const validateJwtConfig = ({ exitOnError = true } = {}) => {
         }
     }
 
+    try {
+        getJwtExpirySeconds();
+    } catch (error) {
+        console.error(`FATAL STARTUP CONFIGURATION ERROR: ${error.message}`);
+        if (exitOnError) process.exit(1);
+        throw error;
+    }
+
     return true;
 };
 
@@ -108,6 +134,3 @@ export const getJwtSecret = () => {
 
     return DEV_FALLBACK_SECRET;
 };
-
-export const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
-
