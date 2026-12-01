@@ -3,6 +3,7 @@ import { User } from "../src/models/user.model.js";
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
+import mongoose from "mongoose";
 
 import {
     isBullMQEnabled,
@@ -557,6 +558,40 @@ describe("Phase 4A: BullMQ Background Worker Infrastructure Suite", () => {
             });
 
             assert.equal(fallbackDeleted.length, 0);
+        });
+
+        it("keeps API readiness independent of producer loss and missing workers", async (t) => {
+            process.env.BULLMQ_ENABLED = "true";
+            process.env.REDIS_ENABLED = "true";
+            const client = { status: "reconnecting" };
+            const connection = mongoose.connection;
+            const original = Object.getOwnPropertyDescriptor(connection, "readyState");
+            Object.defineProperty(connection, "readyState", { value: 1, configurable: true, writable: true });
+            t.after(() => {
+                if (original) Object.defineProperty(connection, "readyState", original);
+                else delete connection.readyState;
+            });
+            _testingQueueService.setClientOverride(client);
+            let workers = [];
+            _testingQueueService.setMockQueue(QUEUE_NAMES.MEDIA_CLEANUP, {
+                getWorkers: async () => workers,
+                close: async () => {},
+            });
+
+            const degraded = await request(app).get("/readyz");
+            assert.equal(degraded.status, 200);
+            assert.equal(degraded.body.bullmq, "disconnected");
+            assert.equal((await request(app).get("/api/v1/health/worker")).body.worker, "unknown");
+
+            client.status = "ready";
+            const noWorker = await request(app).get("/api/v1/health/worker");
+            assert.equal(noWorker.status, 503);
+            assert.deepEqual(noWorker.body, { producer: "connected", worker: "absent", workerCount: 0 });
+            assert.equal((await request(app).get("/readyz")).status, 200);
+            workers = [{ name: "Unsupported client inspection" }];
+            assert.equal((await request(app).get("/api/v1/health/worker")).body.worker, "unknown");
+            workers = [{ id: "1" }];
+            assert.equal((await request(app).get("/api/v1/health/worker")).status, 200);
         });
 
         it("Requirement 28: Liveness probe (/health) remains 200 OK independently of BullMQ state", async () => {
