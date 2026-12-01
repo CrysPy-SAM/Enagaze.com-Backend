@@ -12,6 +12,7 @@ import { getJwtSecret } from "../config/jwt.js";
 import { corsOptions } from "../config/cors.js";
 import { toMessageDto, toPublicProfile } from "../serializers/profile.serializer.js";
 import { checkUserEligibility } from "../services/eligibility.service.js";
+import { broadcastChatMessage, sendChatMessage } from "../services/chatSend.service.js";
 import { calculateUserUnreadCount } from "./chat.controller.js";
 import {
     recordCallInitiated,
@@ -467,198 +468,71 @@ export const connectToSocket = (server) => {
                 sanitizedTempId = clientTempId.trim() || undefined;
             }
 
+            const fail = (err) => {
+                socket.emit("chat:error", err);
+                if (typeof ack === "function") ack({ success: false, ...err });
+            };
+
             try {
                 const sendStart = Date.now();
+                const callerUser = await safeLean(User.findById(socket.userId).select("name dob gender bio photos interests isProfileComplete"));
+                if (!callerUser) return fail({ message: "Authenticated user record not found" });
 
-                // Stage 1: Parallelize caller profile and conversation lookups
-                const [callerUser, conversation] = await Promise.all([
-                    safeLean(User.findById(socket.userId).select("name dob gender bio photos interests isProfileComplete")),
-                    Conversation.findById(conversationId),
-                ]);
-
-                if (!callerUser) {
-                    const err = { message: "Authenticated user record not found" };
-                    socket.emit("chat:error", err);
-                    if (typeof ack === "function") ack({ success: false, ...err });
-                    return;
-                }
-
-                // Authoritative caller eligibility check
-                const eligibility = checkUserEligibility(callerUser);
-                if (!eligibility.isEligible) {
-                    const err = {
-                        code: eligibility.code,
-                        message: eligibility.reason || "Complete your profile and confirm age to send messages",
-                        missingFields: eligibility.missingFields,
-                    };
-                    socket.emit("chat:error", err);
-                    if (typeof ack === "function") ack({ success: false, ...err });
-                    return;
-                }
-
-                if (!conversation) {
-                    const err = { message: "Conversation not found" };
-                    socket.emit("chat:error", err);
-                    if (typeof ack === "function") ack({ success: false, ...err });
-                    return;
-                }
-
-                const isParticipant = conversation.participants.some(
-                    (p) => (p?._id || p).toString() === socket.userId.toString()
-                );
-
-                if (!isParticipant) {
-                    const err = { message: "You are not authorized to send messages in this conversation" };
-                    socket.emit("chat:error", err);
-                    if (typeof ack === "function") ack({ success: false, ...err });
-                    return;
-                }
-
-                const otherParticipantId = conversation.participants.find(
-                    (p) => p.toString() !== socket.userId.toString()
-                );
-
-                // Stage 2: Parallelize block check, match status, and duplicate lookup to collapse 3 round-trips into 1
-                const [isBlocked, match, existing] = await Promise.all([
-                    otherParticipantId ? Block.isBlockedBidirectional(socket.userId, otherParticipantId) : Promise.resolve(false),
-                    conversation.match && mongoose.connection.readyState !== 0
-                        ? safeLean(Match.findById(conversation.match).select("status"))
-                        : Promise.resolve(null),
-                    sanitizedTempId
-                        ? Message.findOne({
-                              conversation: conversationId,
-                              sender: socket.userId,
-                              clientTempId: sanitizedTempId,
-                          }).populate({ path: "sender", select: "name photos" })
-                        : Promise.resolve(null),
-                ]);
-
-                if (isBlocked) {
-                    const err = { code: "BLOCKED_USER", message: "You cannot message this user" };
-                    socket.emit("chat:error", err);
-                    if (typeof ack === "function") ack({ success: false, ...err });
-                    return;
-                }
-
-                if (match) {
-                    if (match.status === "unmatched") {
-                        const err = { code: "MATCH_UNMATCHED", message: "This match has been unmatched" };
-                        socket.emit("chat:error", err);
-                        if (typeof ack === "function") ack({ success: false, ...err });
-                        return;
-                    }
-                    if (match.status !== "active") {
-                        const err = { code: "MATCH_NOT_ACTIVE", message: "An active accepted connection is required for private chat" };
-                        socket.emit("chat:error", err);
-                        if (typeof ack === "function") ack({ success: false, ...err });
-                        return;
-                    }
-                }
-
-                if (existing) {
-                    if (typeof ack === "function") ack({ success: true, message: toMessageDto(existing), duplicate: true });
-                    return;
-                }
-
-                // Persist new message: sender identity is derived STRICTLY from verified socket.userId
                 const persistStart = Date.now();
-                const newMsg = new Message({
-                    conversation: conversationId,
-                    sender: socket.userId,
-                    content: trimmedContent,
-                    clientTempId: sanitizedTempId,
-                    readBy: [socket.userId],
+                const result = await sendChatMessage({
+                    conversationId, sender: callerUser, content: trimmedContent, clientTempId: sanitizedTempId,
                 });
-
-                await newMsg.save();
-
-                // Update conversation's last message tracking
-                conversation.lastMessage = newMsg._id;
-                conversation.lastMessageAt = newMsg.createdAt;
-                if (conversation.hiddenFor && conversation.hiddenFor.length > 0) {
-                    conversation.hiddenFor = [];
-                }
-                await conversation.save();
-
-                // Attach caller profile without an extra round-trip to database
-                newMsg.sender = {
-                    _id: callerUser._id,
-                    name: callerUser.name,
-                    photos: callerUser.photos,
-                };
-                const messageDto = toMessageDto(newMsg);
-                if (!messageDto.sender || !messageDto.sender._id || messageDto.sender.name === "Engaze Member") {
-                    messageDto.sender = {
-                        _id: callerUser._id ? callerUser._id.toString() : socket.userId.toString(),
-                        name: callerUser.name || "Engaze Member",
-                        photos: Array.isArray(callerUser.photos) ? callerUser.photos : [],
-                    };
-                }
-                const persistMs = Date.now() - persistStart;
-
-                // Stage 4: Non-sensitive diagnostic timing metric
-                const totalDurationMs = Date.now() - sendStart;
-                if (process.env.NODE_ENV !== "test") {
-                    console.log(`[ChatLatency] conv=${conversationId} persistMs=${persistMs} totalMs=${totalDurationMs}`);
-                }
-
-                // Broadcast to conversation room AND all participant user rooms (deduplicated by socket.io)
-                const roomName = `conversation:${conversationId}`;
-                let broadcast = io.to(roomName);
-                if (Array.isArray(conversation.participants)) {
-                    for (const p of conversation.participants) {
-                        broadcast = broadcast.to(`user:${p.toString()}`);
+                if (result.error) {
+                    const { error, eligibility } = result;
+                    if (eligibility) {
+                        return fail({
+                            code: eligibility.code,
+                            message: eligibility.reason || "Complete your profile and confirm age to send messages",
+                            missingFields: eligibility.missingFields,
+                        });
                     }
+                    const messages = {
+                        NOT_FOUND: "Conversation not found",
+                        NOT_PARTICIPANT: "You are not authorized to send messages in this conversation",
+                        BLOCKED_USER: "You cannot message this user",
+                        MATCH_UNMATCHED: "This match has been unmatched",
+                        MATCH_NOT_ACTIVE: "An active accepted connection is required for private chat",
+                    };
+                    const coded = error !== "NOT_FOUND" && error !== "NOT_PARTICIPANT";
+                    return fail({ message: messages[error], ...(coded ? { code: error } : {}) });
                 }
-                broadcast.emit("chat:new-message", messageDto);
 
-                // Push real-time unread count notification to recipient user room
-                if (otherParticipantId) {
-                    calculateUserUnreadCount(otherParticipantId)
-                        .then((counts) => {
-                            io.to(`user:${otherParticipantId.toString()}`).emit("chat:unread-count", {
-                                unreadCount: counts.totalUnreadCount,
-                                unreadConversationsCount: counts.unreadConversationsCount,
-                                conversationsUnread: counts.conversationsUnread,
-                            });
-                        })
-                        .catch(() => {});
+                const { message, duplicate, shouldDispatch, participants, recipientId } = result;
+                const totalDurationMs = Date.now() - sendStart;
+                if (!duplicate && process.env.NODE_ENV !== "test") {
+                    console.log(`[ChatLatency] conv=${conversationId} persistMs=${Date.now() - persistStart} totalMs=${totalDurationMs}`);
+                }
 
-                    // Background push notification via FCM
-                    sendChatMessagePush({
-                        recipientId: otherParticipantId,
-                        sender: callerUser,
-                        content: messageDto.content,
-                        mediaUrl: messageDto.mediaUrl || null,
-                        conversationId,
-                    }).catch((err) => {
-                        console.error("[FCM] Chat push error:", err);
-                    });
+                if (shouldDispatch) {
+                    broadcastChatMessage(io, conversationId, participants, message);
+                    if (recipientId) {
+                        calculateUserUnreadCount(recipientId)
+                            .then((counts) => {
+                                io.to(`user:${recipientId}`).emit("chat:unread-count", {
+                                    unreadCount: counts.totalUnreadCount,
+                                    unreadConversationsCount: counts.unreadConversationsCount,
+                                    conversationsUnread: counts.conversationsUnread,
+                                });
+                            })
+                            .catch(() => {});
+                        sendChatMessagePush({
+                            recipientId, sender: callerUser, content: message.content,
+                            mediaUrl: message.mediaUrl || null, conversationId,
+                        }).catch((err) => console.error("[FCM] Chat push error:", err));
+                    }
                 }
 
                 if (typeof ack === "function") {
-                    ack({ success: true, message: messageDto, serverLatencyMs: totalDurationMs });
+                    ack({ success: true, message, ...(duplicate ? { duplicate: true } : { serverLatencyMs: totalDurationMs }) });
                 }
             } catch (e) {
-                // Handle idempotency race condition gracefully
-                if (e.code === 11000 && sanitizedTempId) {
-                    let existingQuery = Message.findOne({
-                        conversation: conversationId,
-                        sender: socket.userId,
-                        clientTempId: sanitizedTempId,
-                    }).populate({ path: "sender", select: "name photos" });
-                    if (typeof existingQuery.lean === "function") existingQuery = existingQuery.lean();
-                    const existing = await existingQuery;
-
-                    if (existing && typeof ack === "function") {
-                        return ack({ success: true, message: toMessageDto(existing), duplicate: true });
-                    }
-                }
-
                 console.error("Socket chat:send error:", e);
-                const err = { message: "Failed to persist and send message" };
-                socket.emit("chat:error", err);
-                if (typeof ack === "function") ack({ success: false, ...err });
+                fail({ message: "Failed to persist and send message" });
             }
         });
 
