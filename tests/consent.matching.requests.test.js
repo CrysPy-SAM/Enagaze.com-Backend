@@ -1,3 +1,4 @@
+import { applyConversationUpdate, claimMessageDispatch } from "./helpers/chatSendPersistence.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -396,6 +397,10 @@ describe("Prompt 10: Consent-Based Match Requests, Connections, Chat & Video Cal
             };
         };
 
+        Conversation.updateOne = async (filter, update) =>
+            applyConversationUpdate(inMemoryConversations, filter, update);
+        Message.updateOne = async (filter, update) =>
+            claimMessageDispatch(inMemoryMessages, filter, update);
         Conversation.findById = (id) => {
             const found = inMemoryConversations.find((c) => c._id.toString() === id?.toString());
             return Promise.resolve(found ? { ...found } : null);
