@@ -7,7 +7,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
 import { User, evaluateAccountStatus } from "../models/user.model.js";
-import { getJwtSecret, JWT_EXPIRES_IN } from "../config/jwt.js";
+import { getJwtSecret, getJwtExpirySeconds } from "../config/jwt.js";
 import { calculateExactAge, evaluateProfileCompleteness, checkUserEligibility } from "../services/eligibility.service.js";
 import { validatePublicPhotoUrl } from "../services/imageValidation.service.js";
 import { validateUsername, normalizeUsername, generateUsernameSuggestions } from "../utils/usernameValidator.js";
@@ -19,7 +19,7 @@ const generateToken = (user) => {
     return jwt.sign(
         { id: user._id, username: user.username },
         getJwtSecret(),
-        { expiresIn: JWT_EXPIRES_IN }
+        { expiresIn: getJwtExpirySeconds() }
     );
 };
 
