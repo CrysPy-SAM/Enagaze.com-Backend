@@ -6,7 +6,7 @@ import cors from "cors";
 import rateLimit from "express-rate-limit";
 import jwt from "jsonwebtoken";
 
-import { validateJwtConfig, getJwtSecret, normalizeSecret, JWT_EXPIRES_IN } from "../src/config/jwt.js";
+import { validateJwtConfig, getJwtSecret, normalizeSecret, getJwtExpirySeconds } from "../src/config/jwt.js";
 import { isOriginAllowed, corsOptions, getAllowedOrigins } from "../src/config/cors.js";
 import mongoose from "mongoose";
 import { app, start } from "../src/app.js";
@@ -150,7 +150,7 @@ describe("Batch 1 Security Hardening Test Suite", () => {
 
             const secret = getJwtSecret();
             const payload = { id: "user_123", username: "alice" };
-            const token = jwt.sign(payload, secret, { expiresIn: JWT_EXPIRES_IN });
+            const token = jwt.sign(payload, secret, { expiresIn: getJwtExpirySeconds() });
 
             const decoded = jwt.verify(token, getJwtSecret());
             assert.equal(decoded.id, "user_123");
