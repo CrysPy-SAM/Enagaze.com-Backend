@@ -171,6 +171,14 @@ describe("Prompt 11.1: Backend Startup, Health, Liveness & Readiness Suite", () 
             assert.equal(res.body.database, "disconnected");
         });
 
+        it("readiness follows MongoDB disconnect and recovery while liveness stays up", async () => {
+            for (const [state, expected] of [[1, 200], [0, 503], [2, 503], [1, 200]]) {
+                Object.defineProperty(mongoose.connection, "readyState", { value: state, configurable: true, writable: true });
+                assert.equal((await request(app).get("/readyz")).status, expected);
+                assert.equal((await request(app).get("/livez")).status, 200);
+            }
+        });
+
         it("Liveness and readiness semantics are strictly distinct when DB is disconnected", async () => {
             Object.defineProperty(mongoose.connection, "readyState", { value: 0, configurable: true, writable: true });
 
