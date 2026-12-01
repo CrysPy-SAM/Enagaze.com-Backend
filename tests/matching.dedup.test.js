@@ -1,3 +1,4 @@
+import { applyConversationUpdate, claimMessageDispatch } from "./helpers/chatSendPersistence.js";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -251,6 +252,10 @@ describe("Prompt 8: Matching Correctness, Duplicate Recovery & clientTempId Suit
             };
         };
 
+        Conversation.updateOne = async (filter, update) =>
+            applyConversationUpdate(inMemoryConversations, filter, update);
+        Message.updateOne = async (filter, update) =>
+            claimMessageDispatch(inMemoryMessages, filter, update);
         Conversation.findById = (id) => {
             const found = inMemoryConversations.find((c) => c._id.toString() === id.toString()) || null;
             if (found) {
@@ -289,7 +294,7 @@ describe("Prompt 8: Matching Correctness, Duplicate Recovery & clientTempId Suit
             const found = inMemoryMessages.find((m) => {
                 if (filter._id && m._id.toString() !== filter._id.toString()) return false;
                 if (filter.conversation && m.conversation.toString() !== filter.conversation.toString()) return false;
-                if (filter.sender && m.sender.toString() !== filter.sender.toString()) return false;
+                if (filter.sender && String(m.sender?._id || m.sender) !== String(filter.sender)) return false;
                 if (filter.clientTempId !== undefined && m.clientTempId !== filter.clientTempId) return false;
                 return true;
             }) || null;
@@ -304,6 +309,7 @@ describe("Prompt 8: Matching Correctness, Duplicate Recovery & clientTempId Suit
                     sender: senderUser,
                     content: found.content,
                     clientTempId: found.clientTempId,
+                    sendPending: found.sendPending,
                     readBy: found.readBy,
                     createdAt: found.createdAt,
                     updatedAt: found.updatedAt,
