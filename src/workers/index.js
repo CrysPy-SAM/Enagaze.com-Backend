@@ -13,6 +13,8 @@
  */
 
 import dotenv from "dotenv";
+import mongoose from "mongoose";
+import { getMongoConnectionOptions } from "../config/database.js";
 import { fileURLToPath } from "url";
 import { Worker } from "bullmq";
 import {
@@ -32,6 +34,7 @@ dotenv.config();
 let activeWorker = null;
 let activeWorkerClient = null;
 let isShuttingDown = false;
+let ownsMongoConnection = false;
 
 /**
  * Initializes and starts all registered BullMQ worker processors.
@@ -156,6 +159,10 @@ export const shutdownWorkerProcess = async ({ timeoutMs = 10000 } = {}) => {
             activeWorkerClient = null;
         }
 
+        if (ownsMongoConnection) {
+            ownsMongoConnection = false;
+            await mongoose.disconnect();
+        }
         console.log("[BullMQ:Worker] Worker shutdown complete.");
     } finally {
         isShuttingDown = false;
@@ -173,9 +180,15 @@ const isDirectExecution = () => {
 };
 
 if (isDirectExecution()) {
-    startWorkerProcess({ registerSignalHandlers: true }).catch((err) => {
-        console.error("Fatal worker startup failure:", err.message);
+    try {
+        validateBullMQConfig();
+        if (!process.env.MONGO_URI) throw new Error("MONGO_URI is required for photo cleanup");
+        await mongoose.connect(process.env.MONGO_URI, getMongoConnectionOptions());
+        ownsMongoConnection = true;
+        await startWorkerProcess({ registerSignalHandlers: true });
+    } catch {
+        console.error("Fatal media cleanup worker startup failure. Verify MongoDB and Redis configuration.");
         process.exit(1);
-    });
+    }
 }
 
