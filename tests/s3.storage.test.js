@@ -1,3 +1,4 @@
+import { deleteRetiredPhoto, extractPhotoKey, preparePhotoMutation, savePhotoMutation, sweepPhotoCleanup } from "../src/services/photoCleanup.service.js";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "crypto";
@@ -61,6 +62,17 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
         setStorageAdapter(null);
     });
 
+    const originalExists = User.exists;
+    const originalUpdateOne = User.updateOne;
+
+    async function runDueCleanup(key) {
+        const item = mockAlice.photoCleanup.find((intent) => intent.key === key);
+        assert.ok(item, "cleanup intent was persisted");
+        return deleteRetiredPhoto({
+            key, userId: userAliceId, adapter: getStorageAdapter(), now: item.dueAt,
+        });
+    }
+
     beforeEach(() => {
         setStorageAdapter(null);
         process.env.JWT_SECRET = "test-jwt-secret-for-s3-integration-minimum-32-chars";
@@ -83,6 +95,25 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             },
         };
 
+        mockAlice.photoCleanup = [];
+        mockBob.photoCleanup = [];
+        User.exists = (filter) => ({ read: async () => {
+            if (filter.photos) {
+                return [mockAlice, mockBob].some((user) => user.photos.some((url) => filter.photos.test(url)));
+            }
+            const { key, dueAt } = filter.photoCleanup.$elemMatch;
+            return mockAlice.photoCleanup.some((item) => item.key === key && item.dueAt <= dueAt.$lte);
+        } });
+        User.updateOne = async (filter, update) => {
+            if (update.$push) mockAlice.photoCleanup.push(update.$push.photoCleanup);
+            if (update.$pull) {
+                mockAlice.photoCleanup = mockAlice.photoCleanup.filter((item) => item.key !== update.$pull.photoCleanup.key);
+            }
+            if (update.$max) {
+                const item = mockAlice.photoCleanup.find((intent) => intent.key === filter["photoCleanup.key"]);
+                if (item) item.dueAt = update.$max["photoCleanup.$[item].dueAt"];
+            }
+        };
         User.findById = async (id) => {
             if (String(id) === String(userAliceId)) return mockAlice;
             if (String(id) === String(userBobId)) return mockBob;
@@ -91,8 +122,87 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
     });
 
     afterEach(() => {
+        User.exists = originalExists;
+        User.updateOne = originalUpdateOne;
         setStorageAdapter(null);
         process.env = { ...originalEnv };
+    });
+
+    describe("Durable photo cleanup", () => {
+        const key = `profile-photos/${userAliceId}/test-photo.jpg`;
+        const privatePath = `/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`;
+
+        it("extracts the same key from encoded, legacy, CDN and bucket URL paths", () => {
+            for (const url of [
+                privatePath, `https://api.example.com${privatePath}?v=2`,
+                `/api/v1/users/profile/photo/media/${encodeURIComponent(encodeURIComponent(key))}`,
+                `/api/v1/users/profile/photo/media/${key}`,
+                `https://cdn.example.com/photos/${key}#preview`,
+                `https://bucket.s3.amazonaws.com/${key}?signed=fixture`,
+            ]) assert.equal(extractPhotoKey(url), key);
+            for (const url of [
+                "https://cdn.example.com/%zz", `https://outside.example/?key=/${key}`,
+                `https://cdn.example.com/${key}/extra`, "file:///private",
+            ]) assert.equal(extractPhotoKey(url), null);
+        });
+
+        it("recovers a committed intent after dispatch was skipped and retries an S3 false result", async (t) => {
+            mockAlice.photos = [privatePath];
+            preparePhotoMutation(mockAlice, []);
+            await savePhotoMutation(mockAlice);
+            t.mock.method(User, "find", () => ({
+                select: () => ({ limit: () => ({ lean: async () => [mockAlice] }) }),
+            }));
+            let attempts = 0;
+            const adapter = { deleteObject: async () => ++attempts > 1 };
+            const dueAt = mockAlice.photoCleanup[0].dueAt;
+            await sweepPhotoCleanup(adapter, new Date(dueAt.getTime() - 1));
+            assert.equal(attempts, 0);
+            await sweepPhotoCleanup(adapter, dueAt);
+            assert.equal(attempts, 1);
+            assert.equal(mockAlice.photoCleanup.length, 1);
+            await sweepPhotoCleanup(adapter, mockAlice.photoCleanup[0].dueAt);
+            assert.equal(attempts, 2);
+            assert.equal(mockAlice.photoCleanup.length, 0);
+            assert.deepEqual(await deleteRetiredPhoto({ key, userId: userAliceId, adapter }), {
+                deleted: false, reason: "no_due_intent",
+            });
+            assert.equal(attempts, 2);
+        });
+
+        it("does not delete an active alias in any user or accept an unowned key", async () => {
+            mockAlice.photoCleanup = [{ key, dueAt: new Date(0) }];
+            mockBob.photos = [`https://api.example.com${privatePath}`];
+            const adapter = { deleteObject: async () => assert.fail("Active photo reached storage deletion") };
+            assert.equal((await deleteRetiredPhoto({ key, userId: userAliceId, adapter })).reason, "referenced");
+            assert.equal((await deleteRetiredPhoto({ key, userId: userBobId, adapter })).reason, "unauthorized_key");
+            assert.equal((await deleteRetiredPhoto({ key, adapter })).reason, "unauthorized_key");
+            assert.equal((await deleteRetiredPhoto({
+                key: `profile-photos/${userAliceId}/../active.jpg`, userId: userAliceId, adapter,
+            })).reason, "unauthorized_key");
+        });
+
+        it("atomically saves the photo and intent and rejects a concurrent stale replacement", async (t) => {
+            const first = User.hydrate({ _id: userAliceId, name: "Alice Active", username: "alice_active", password: "fixture-password", photos: [privatePath], __v: 0 });
+            const second = User.hydrate({ _id: userAliceId, name: "Alice Active", username: "alice_active", password: "fixture-password", photos: [privatePath], __v: 0 });
+            const replacement = `https://cdn.example.com/profile-photos/${userAliceId}/replacement.jpg`;
+            const other = `https://cdn.example.com/profile-photos/${userAliceId}/other.jpg`;
+            preparePhotoMutation(first, [replacement]);
+            preparePhotoMutation(second, [other]);
+            let stored = { photos: [privatePath], photoCleanup: [] };
+            t.mock.method(User.collection, "updateOne", async (filter, update) => {
+                if (String(stored.photos) !== String(filter.photos)) return { matchedCount: 0 };
+                stored = {
+                    photos: update.$set.photos,
+                    photoCleanup: [...stored.photoCleanup, ...update.$push.photoCleanup.$each],
+                };
+                return { matchedCount: 1, modifiedCount: 1 };
+            });
+            await savePhotoMutation(first);
+            await assert.rejects(() => savePhotoMutation(second), { statusCode: 409 });
+            assert.deepEqual(stored.photos, [replacement]);
+            assert.deepEqual(stored.photoCleanup.map((intent) => intent.key), [key]);
+        });
     });
 
     describe("1. Environment Configuration & Validation", () => {
@@ -440,6 +550,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             );
 
             // Verified: Oversized object was deleted from S3
+            await runDueCleanup(key);
             assert.ok(deleteCalledWith && deleteCalledWith.includes(key));
             // Verified: Existing profile photos remain preserved
             assert.deepEqual(mockAlice.photos, initialAlicePhotos);
@@ -489,6 +600,8 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
                     return true;
                 }
             );
+
+            await runDueCleanup(key);
 
             assert.ok(deleteCalledWith && deleteCalledWith.includes(key));
             assert.deepEqual(mockAlice.photos, initialAlicePhotos);
@@ -627,11 +740,12 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             assert.equal(result.success, true);
             assert.equal(mockAlice.photos[0], `https://photos.engaze.com/${newKey}`);
 
+            await runDueCleanup(`profile-photos/${userAliceId}/oldPhoto.jpg`);
             // Old photo was deleted from S3
             assert.ok(deletedKey && deletedKey.includes("oldPhoto.jpg"));
         });
 
-        it("preserves old photo and rolls back new uploaded object if database save fails", async () => {
+        it("leaves uploaded bytes available if database save fails", async () => {
             const oldPhotoUrl = "https://photos.engaze.com/profile-photos/65cb11111111111111111111/oldPhoto.jpg";
             mockAlice.photos = [oldPhotoUrl];
             mockAlice.save = async () => {
@@ -679,10 +793,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
                 }
             );
 
-            // Verified: The newly uploaded object was rolled back/deleted from S3
-            assert.ok(deletedKey && deletedKey.includes(newKey));
-            // Verified: Old photo was NOT deleted
-            assert.ok(!deletedKey.includes("oldPhoto.jpg"));
+            assert.equal(deletedKey, null);
         });
 
         it("deleteProfilePhoto removes photo from user doc and deletes object from S3", async () => {
@@ -704,6 +815,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             const result = await deleteProfilePhoto(userAliceId, 0);
             assert.equal(result.success, true);
             assert.equal(result.photos.length, 0);
+            await runDueCleanup(`profile-photos/${userAliceId}/todelete.jpg`);
             assert.ok(deletedUrl && deletedUrl.includes("todelete.jpg"));
         });
 
@@ -848,7 +960,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
         it("cleans up previous private-mode photo key from S3 when photo is replaced", async () => {
             const oldKey = `profile-photos/${userAliceId}/old_private.jpg`;
-            mockAlice.photos = [`/api/v1/users/profile/photo/media/${oldKey}`];
+            mockAlice.photos = [`/api/v1/users/profile/photo/media/${encodeURIComponent(oldKey)}`];
 
             const newKey = `profile-photos/${userAliceId}/new_private.jpg`;
             const uploadToken = createUploadToken({
@@ -881,6 +993,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const result = await confirmPhotoUpload(userAliceId, { key: newKey, uploadToken, targetIndex: 0 });
             assert.equal(result.success, true);
+            await runDueCleanup(oldKey);
             assert.equal(deletedKeys.length, 1);
             assert.ok(deletedKeys[0].includes("old_private.jpg"));
         });
