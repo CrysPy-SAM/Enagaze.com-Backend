@@ -125,35 +125,20 @@ If a separate Render Background Worker is provisioned in the future, it requires
 
 ---
 
+Photo cleanup workers require `MONGO_URI` for the same database as the API.
+The worker checks the persisted intent and live photo references before any S3 delete.
+The API also retries due intents when BullMQ is disabled or unavailable. Stop older
+cleanup workers before enabling this implementation, since older processors bypass
+the live reference check. Existing jobs without a durable intent are skipped.
+
 ## 4. Architectural Evaluation: Do We Need a Worker & Redis Right Now?
 
-### 4.1 Real Code Behavior When BullMQ is Disabled
-In [src/services/storage.service.js](file:///d:/code/Engaze.com/backend/src/services/storage.service.js):
-```javascript
-export async function dispatchMediaCleanup({ key, userId, adapter }) {
-    if (isBullMQEnabled()) {
-        try {
-            await enqueueMediaCleanup({ key, userId });
-            return;
-        } catch (enqueueErr) {
-            console.warn("BullMQ enqueue failed; falling back to inline deletion:", enqueueErr?.message);
-        }
-    }
-    // Fallback or disabled path: delete inline
-    try {
-        const effectiveAdapter = adapter || getStorageAdapter();
-        if (effectiveAdapter && typeof effectiveAdapter.deleteObject === "function") {
-            await effectiveAdapter.deleteObject(key);
-        }
-    } catch (cleanupErr) {
-        console.warn("Non-fatal storage object cleanup error:", cleanupErr?.message);
-    }
-}
-```
-**Key Finding**:
-1. When `BULLMQ_ENABLED=false`, the server deletes obsolete S3 photos inline within the request lifecycle.
-2. The deletion call is wrapped in a defensive `try...catch` block. Even if S3 fails, user photo updates succeed without throwing an HTTP 500.
-3. Media replacement is a low-frequency user action (profile photo changes). It does not create significant event-loop blocking.
+### 4.1 Photo cleanup with or without BullMQ
+
+Photo mutations write their cleanup intents to MongoDB. Objects become eligible
+after the upload authorization window closes. The API sweep retries due intents
+with or without BullMQ. Enqueueing through BullMQ provides a second processing
+path. Both paths verify ownership and live references before storage deletion.
 
 ### 4.2 Render Cost & Plan Considerations
 - **Render Web Services**: Have a Free tier option (512MB RAM, spins down after 15m inactivity).
@@ -166,11 +151,11 @@ export async function dispatchMediaCleanup({ key, userId, adapter }) {
 ### 4.3 Recommendation: Safest Next Step
 **Do NOT provision a Render Background Worker or enable BullMQ in production at this time.**
 
-The application is currently running smoothly as a single-instance Web Service. The inline fallback path for media cleanup is tested, resilient, and non-blocking. 
+The single-instance API can service the current photo cleanup path through its periodic sweep.
 
 Only introduce Redis and Background Workers when:
 1. Horizontal scaling across 2+ Web Service instances is required (necessitating distributed presence and Socket.IO adapter).
-2. Asynchronous job throughput exceeds inline request capacity (e.g., video processing or batch email generation).
+2. Asynchronous job throughput exceeds API sweep capacity (e.g., video processing or batch email generation).
 
 ---
 
@@ -260,7 +245,7 @@ curl -i https://enagaze-com-backend.onrender.com/api/v1/health
 - [ ] Verify image preview displays and saves.
 - [ ] Upload a replacement photo.
 - [ ] Verify that:
-  - When BullMQ is disabled: S3 deletion occurs inline immediately without errors.
+  - When BullMQ is disabled: the API sweep removes the retired object after the upload authorization window.
   - When BullMQ is enabled: Check worker logs in Render Dashboard to see:
     `[BullMQ:Worker] Job media-cleanup-... (cleanup-object) completed successfully.`
 
@@ -274,7 +259,7 @@ If any Redis or BullMQ issue occurs, revert immediately without redeploying code
    - Set `BULLMQ_ENABLED=false`
    - Set `REDIS_ENABLED=false`
 2. Save changes. Render restarts the Node.js process gracefully.
-3. The server immediately falls back to local in-memory operation and inline S3 deletion.
+3. The API resumes processing durable photo cleanup intents after restart.
 
 ### 7.2 Service Rollback via Render Deploy History
 1. In Render Dashboard $\rightarrow$ Web Service $\rightarrow$ **Events**.
