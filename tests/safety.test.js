@@ -29,10 +29,10 @@ import {
     matchOrQueueUser,
     endActiveCallBetweenUsers,
 } from "../src/controllers/randomCallManager.js";
-import { getJwtSecret, JWT_EXPIRES_IN } from "../src/config/jwt.js";
+import { getJwtSecret, getJwtExpirySeconds } from "../src/config/jwt.js";
 
 const makeToken = (payload) =>
-    jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN });
+    jwt.sign(payload, getJwtSecret(), { expiresIn: getJwtExpirySeconds() });
 
 describe("Prompt 6: Block, Report, Unmatch & Moderation Suite", () => {
     const userAId = "65ca11111111111111111111";
