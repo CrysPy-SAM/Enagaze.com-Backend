@@ -155,6 +155,7 @@ describe("Prompt 10: WebRTC Instrumentation, Connection Reliability & TURN-Ready
             assert.equal(turnEntry.urls.length, 2);
             assert.equal(turnEntry.username, "test-turn-user");
             assert.equal(turnEntry.credential, "test-turn-password");
+            assert.equal(config.turnCredentialsExpireAt, null);
         });
 
         it("generates time-limited ephemeral HMAC credentials when TURN_SECRET is configured", () => {
@@ -170,6 +171,7 @@ describe("Prompt 10: WebRTC Instrumentation, Connection Reliability & TURN-Ready
 
             const turnEntry = config.iceServers[1];
             assert.ok(turnEntry.username.includes(":alice_456"));
+            assert.equal(config.turnCredentialsExpireAt, Number(turnEntry.username.split(":")[0]) * 1000);
             assert.ok(typeof turnEntry.credential === "string" && turnEntry.credential.length > 10);
 
             // Verify expiry timestamp in username
@@ -235,6 +237,8 @@ describe("Prompt 10: WebRTC Instrumentation, Connection Reliability & TURN-Ready
             assert.equal(res.body.success, true);
             assert.ok(Array.isArray(res.body.iceServers));
             assert.equal(res.body.iceTransportPolicy, "all");
+            assert.equal(res.headers["cache-control"], "no-store");
+            assert.ok(Number.isFinite(res.body.serverTime));
         });
 
         it("POST /api/v1/webrtc/diagnostics accepts low-cardinality metadata and stores safely", async () => {
