@@ -68,8 +68,11 @@ function finishDirectCall(io, call, {
     const finalizer = (async () => {
         for (const userId of recipients) {
             io.to(`user:${userId}`).emit(event, { callId: call.callId, reason: eventReason });
-            sendCallCancelledPush({ calleeId: userId, callId: call.callId, reason: pushReason })
+            sendCallCancelledPush({ calleeId: userId, callId: call.callId, reason: pushReason, expiresAt: call.expiresAt })
                 .catch((err) => console.error("[FCM] Call termination push error:", err));
+        }
+        if (!recipients.includes(call.calleeId) && call.status === "ringing") {
+            dismissCalleeRinging(io, call, pushReason);
         }
         await (call.acceptanceWrite || call.initiationWrite);
         await recordCallEnded({ callId: call.callId, endReason: reason, endedByUserId, io });
@@ -77,6 +80,14 @@ function finishDirectCall(io, call, {
     pendingDirectCallFinalizers.add(finalizer);
     finalizer.then(() => pendingDirectCallFinalizers.delete(finalizer));
     return finalizer;
+}
+
+function dismissCalleeRinging(io, call, reason, ownerSocketId) {
+    let recipients = io.to(`user:${call.calleeId}`);
+    if (ownerSocketId) recipients = recipients.except(ownerSocketId);
+    recipients.emit("call:ringing-ended", { callId: call.callId, reason });
+    sendCallCancelledPush({ calleeId: call.calleeId, callId: call.callId, reason, expiresAt: call.expiresAt })
+        .catch((err) => console.error("[FCM] Call dismissal push error:", err));
 }
 
 export async function drainDirectCalls(io, timeoutMs) {
@@ -1197,6 +1208,8 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 }
 
                 const callId = `call_${crypto.randomUUID()}`;
+                const createdAt = Date.now();
+                const expiresAt = createdAt + DIRECT_CALL_RING_MS;
                 // Set ringing timeout
                 const timeoutHandle = setTimeout(() => {
                     const call = activeDirectCalls.get(callId);
@@ -1217,7 +1230,8 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     conversationId: conversationId || null,
                     callType,
                     receiverAlerted,
-                    createdAt: Date.now(),
+                    createdAt,
+                    expiresAt,
                     timeoutHandle,
                 };
 
@@ -1235,7 +1249,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     receiverAlerted,
                 });
                 await callSession.initiationWrite;
-                if (activeDirectCalls.get(callId) !== callSession) {
+                if (!isRinging(callSession)) {
                     return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended");
                 }
 
@@ -1245,6 +1259,8 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     caller: toPublicProfile(callerUser),
                     conversationId: conversationId || null,
                     callType,
+                    expiresAt,
+                    serverTime: Date.now(),
                 });
 
                 // Dispatch native FCM high-priority push so Android rings in background or swiped-away
@@ -1254,6 +1270,8 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     callId,
                     callType,
                     conversationId,
+                    expiresAt,
+                    stillRinging: () => isRinging(callSession),
                 }).catch((err) => console.error("[FCM] Call initiate push error:", err));
 
                 if (typeof ack === "function") {
@@ -1267,10 +1285,13 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             }
         });
 
+        const isRinging = (call) => call?.status === "ringing" &&
+            activeDirectCalls.get(call.callId) === call && Date.now() < call.expiresAt;
+
         const getLiveCall = (callId) => {
             const call = activeDirectCalls.get(callId);
             if (call?.status === "connected") return call;
-            if (call?.status === "ringing" && Date.now() < call.createdAt + DIRECT_CALL_RING_MS) return call;
+            if (isRinging(call)) return call;
             return null;
         };
 
@@ -1282,6 +1303,15 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             if (emit) socket.emit("call:error", { code, message, ...(callId ? { callId } : {}) });
             if (typeof ack === "function") ack({ success: false, code, message });
         };
+
+        socket.on("call:check-ringing", (data, ack) => {
+            const callId = data?.callId;
+            const call = activeDirectCalls.get(callId);
+            if (isDraining() || !isRinging(call) || socket.userId !== call.calleeId) {
+                return rejectCall(ack, "CALL_NOT_FOUND", "Call is no longer ringing", false);
+            }
+            if (typeof ack === "function") ack({ success: true, callId, expiresAt: call.expiresAt, serverTime: Date.now() });
+        });
 
         socket.on("call:accept", async (data, ack) => {
             const callId = data?.callId;
@@ -1299,6 +1329,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 call.status = "connected";
                 call.calleeSocketId = socket.id;
                 socket.join(`direct-call:${callId}`);
+                dismissCalleeRinging(io, call, "accepted", socket.id);
                 call.acceptanceWrite = call.initiationWrite.then(() => recordCallAccepted({ callId }));
             }
 
@@ -1369,7 +1400,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
         socket.on("call:decline", async (data, ack) => {
             const call = getLiveCall(data?.callId);
-            if (call?.status !== "ringing") {
+            if (!isRinging(call)) {
                 return rejectCall(ack, "CALL_NOT_FOUND", "Ringing call session not found", false);
             }
             if (socket.userId !== call.calleeId) {
