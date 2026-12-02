@@ -10,10 +10,10 @@ import { Report } from "../src/models/report.model.js";
 import userRoutes from "../src/routes/users.routes.js";
 import moderationRoutes from "../src/routes/moderation.routes.js";
 import { toPublicProfile } from "../src/serializers/profile.serializer.js";
-import { getJwtSecret, JWT_EXPIRES_IN } from "../src/config/jwt.js";
+import { getJwtSecret, getJwtExpirySeconds } from "../src/config/jwt.js";
 
 const makeToken = (payload) =>
-    jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN });
+    jwt.sign(payload, getJwtSecret(), { expiresIn: getJwtExpirySeconds() });
 
 describe("Prompt 6.1: Moderator Authorization & Privilege Escalation Security Suite", () => {
     const regularUserId = "65ca11111111111111111111";
@@ -224,6 +224,23 @@ describe("Prompt 6.1: Moderator Authorization & Privilege Escalation Security Su
             assert.equal(res.status, 401);
             assert.equal(res.body.success, false);
             assert.match(res.body.message, /invalid authentication token/i);
+        });
+
+        it("rejects an expired, correctly signed moderator token", async () => {
+            const lifetime = getJwtExpirySeconds();
+            const iat = Math.floor(Date.now() / 1000) - lifetime - 60;
+            const token = makeToken({ id: modUserId, username: "moderator_user", iat });
+            const claims = jwt.verify(token, getJwtSecret(), { ignoreExpiration: true });
+            assert.equal(claims.id, modUserId);
+            assert.equal(claims.exp - claims.iat, lifetime);
+            assert.ok(claims.exp < Math.floor(Date.now() / 1000));
+
+            const res = await request(app)
+                .get("/api/v1/moderation/reports")
+                .set("Authorization", `Bearer ${token}`);
+            assert.equal(res.status, 401);
+            assert.equal(res.body.success, false);
+            assert.match(res.body.message, /session expired/i);
         });
 
         it("Scenario 9: Request with invalid x-moderator-secret returns 403 Forbidden", async () => {
