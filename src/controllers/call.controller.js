@@ -147,7 +147,7 @@ export const recordCallEnded = async ({ callId, endReason = "ended", endedByUser
                 } else {
                     call.status = "no_answer";
                 }
-            } else if (endReason === "cancelled" || endReason === "ended_by_partner") {
+            } else if (endReason === "cancelled" || endReason === "ended_by_partner" || endReason === "server_restart") {
                 // Caller hung up before callee answered
                 if (call.receiverAlerted) {
                     // Receiver's phone was ringing, but caller hung up before answer -> Missed call for receiver
