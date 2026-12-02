@@ -1,3 +1,4 @@
+import Call from "../src/models/call.model.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -6,7 +7,7 @@ import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { io as ioClient } from "socket.io-client";
 
-import { connectToSocket, _resetInMemoryDirectCalls } from "../src/controllers/socketManager.js";
+import { connectToSocket, drainDirectCalls, _resetInMemoryDirectCalls } from "../src/controllers/socketManager.js";
 import { getJwtSecret } from "../src/config/jwt.js";
 import { User } from "../src/models/user.model.js";
 import { Match } from "../src/models/match.model.js";
@@ -249,6 +250,67 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             } finally {
                 clock.mock.restore();
             }
+        });
+
+        it("joins duplicate initiations and only acknowledges repeated accepts from the bound socket", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const otherDevice = await open(t, tokenB);
+            const data = await ring(caller);
+            const replay = await command(caller, "call:initiate", { targetUserId: String(mockUserB._id) });
+            assert.equal(replay.callId, data.callId);
+            const accepted = [];
+            caller.on("call:accepted", (event) => accepted.push(event.callId));
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            assert.equal((await command(otherDevice, "call:accept", data)).code, "CALL_UNAUTHORIZED");
+            await command(caller, "call:join", data);
+            assert.deepEqual(accepted, [data.callId]);
+        });
+
+        it("supersedes a ringing session through room cleanup and peer notification", async (t) => {
+            const caller = await open(t, tokenA);
+            const previousCallee = await open(t, tokenB);
+            const data = await ring(caller);
+            inMemoryMatches.push({ userPair: Match.getCanonicalPair(mockUserA._id, mockUserC._id), status: "active" });
+            const terminated = eventOnce(previousCallee, "call:ended");
+            const next = await command(caller, "call:initiate", { targetUserId: String(mockUserC._id) });
+            assert.equal(next.success, true);
+            assert.notEqual(next.callId, data.callId);
+            assert.deepEqual(await terminated, { ...data, reason: "cancelled" });
+            assert.equal(ioServer.sockets.adapter.rooms.has("direct-call:" + data.callId), false);
+            assert.equal((await command(previousCallee, "call:accept", data)).code, "CALL_NOT_FOUND");
+            assert.equal((await command(caller, "call:join", { callId: next.callId })).success, true);
+        });
+
+        it("drains ringing history within a bounded budget and waits for already pending finalization", async (t) => {
+            const caller = await open(t, tokenA);
+            const descriptor = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
+            Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true, writable: true });
+            t.after(() => {
+                if (descriptor) Object.defineProperty(mongoose.connection, "readyState", descriptor);
+                else delete mongoose.connection.readyState;
+            });
+            let savedCall;
+            let release;
+            const saveGate = new Promise((resolve) => { release = resolve; });
+            t.mock.method(Call, "findOneAndUpdate", async (_filter, update) => {
+                savedCall = {
+                    ...update.$setOnInsert,
+                    save: async () => saveGate,
+                };
+                return savedCall;
+            });
+            t.mock.method(Call, "findOne", async () => savedCall);
+            const data = await ring(caller);
+            try {
+                assert.equal(await drainDirectCalls(ioServer, 10), false);
+                assert.equal(savedCall.endReason, "server_restart");
+                assert.equal((await command(caller, "call:join", data)).code, "CALL_NOT_FOUND");
+            } finally {
+                release();
+            }
+            assert.equal(await drainDirectCalls(ioServer, 2000), true);
         });
 
         it("ignores an unrelated socket disconnect and finalizes an owner disconnect once", async (t) => {
