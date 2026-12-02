@@ -136,6 +136,36 @@ const cleanupStaleTokens = async (tokens, responses) => {
     }
 };
 
+export function buildIncomingCallPush({ tokens, caller, callId, callType, conversationId, expiresAt }, timestamp = Date.now()) {
+    const ttl = expiresAt - timestamp;
+    if (!Number.isSafeInteger(expiresAt) || ttl <= 0) {
+        return null;
+    }
+
+    const callerId = caller?._id?.toString() || caller?.id?.toString() || "";
+    const callerName = caller?.name || caller?.username || "Engaze Match";
+    const callerPhoto = caller?.photos?.[0] || caller?.photo || "";
+
+    return {
+        tokens,
+        data: {
+            type: "incoming_call",
+            callId: String(callId),
+            callerId: String(callerId),
+            callerName: String(callerName),
+            callerPhoto: String(callerPhoto),
+            callType: String(callType),
+            conversationId: conversationId ? String(conversationId) : "",
+            timestamp: String(timestamp),
+            expiresAt: String(expiresAt),
+        },
+        android: {
+            priority: "high",
+            ttl,
+        },
+    };
+}
+
 /**
  * Sends a high-priority data-only push for an incoming direct 1-on-1 video/audio call.
  * This wakes up Android OS and native FirebaseMessagingService even if the app is swiped away.
@@ -146,6 +176,8 @@ export const sendIncomingCallPush = async ({
     callId,
     callType = "video",
     conversationId = null,
+    expiresAt,
+    stillRinging = () => true,
 }) => {
     try {
         if (!calleeId || !callId) return { sentCount: 0 };
@@ -153,27 +185,9 @@ export const sendIncomingCallPush = async ({
         const tokens = await DeviceToken.getActiveTokensForUser(calleeId);
         if (!tokens || tokens.length === 0) return { sentCount: 0, noTokens: true };
 
-        const callerId = caller?._id?.toString() || caller?.id?.toString() || "";
-        const callerName = caller?.name || caller?.username || "Engaze Match";
-        const callerPhoto = caller?.photos?.[0] || caller?.photo || "";
-
-        const payload = {
-            tokens,
-            data: {
-                type: "incoming_call",
-                callId: String(callId),
-                callerId: String(callerId),
-                callerName: String(callerName),
-                callerPhoto: String(callerPhoto),
-                callType: String(callType),
-                conversationId: conversationId ? String(conversationId) : "",
-                timestamp: String(Date.now()),
-            },
-            android: {
-                priority: "high",
-                ttl: 45 * 1000, // 45 seconds TTL matching call ringing timeout
-            },
-        };
+        if (!stillRinging()) return { sentCount: 0, noLongerRinging: true };
+        const payload = buildIncomingCallPush({ tokens, caller, callId, callType, conversationId, expiresAt });
+        if (!payload) return { sentCount: 0, noLongerRinging: true };
 
         if (!isInitialized || !fcmApp) {
             console.log(`[FCM Mock] Incoming call push dispatched to ${tokens.length} token(s) for call ${callId}`);
@@ -199,7 +213,7 @@ export const sendIncomingCallPush = async ({
  * Sends a high-priority cancellation signal to dismiss the incoming call notification
  * if the caller hangs up before the receiver answers.
  */
-export const sendCallCancelledPush = async ({ calleeId, callId, reason = "cancelled" }) => {
+export const sendCallCancelledPush = async ({ calleeId, callId, reason = "cancelled", expiresAt }) => {
     try {
         if (!calleeId || !callId) return { sentCount: 0 };
         if (mongoose.connection?.readyState !== 1) return { sentCount: 0, dbNotReady: true };
@@ -212,6 +226,7 @@ export const sendCallCancelledPush = async ({ calleeId, callId, reason = "cancel
                 type: "call_cancelled",
                 callId: String(callId),
                 reason: String(reason),
+                ...(Number.isSafeInteger(expiresAt) ? { expiresAt: String(expiresAt) } : {}),
                 timestamp: String(Date.now()),
             },
             android: {
