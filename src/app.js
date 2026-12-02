@@ -9,7 +9,7 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 
-import { connectToSocket } from "./controllers/socketManager.js";
+import { connectToSocket, drainDirectCalls } from "./controllers/socketManager.js";
 import userRoutes from "./routes/users.routes.js";
 import discoveryRoutes from "./routes/discovery.routes.js";
 import matchRoutes from "./routes/matches.routes.js";
@@ -88,7 +88,7 @@ server.on("clientError", (err, socket) => {
     socket.destroy();
   }
 });
-const io = connectToSocket(server);
+const io = connectToSocket(server, { isDraining: () => isShuttingDown });
 app.set("io", io);
 
 app.set("port", process.env.PORT || 8000);
@@ -618,6 +618,7 @@ const gracefulShutdown = async (
   console.log(`Received ${signal}. Initiating graceful shutdown...`);
 
   let timedOut = false;
+  const shutdownDeadline = Date.now() + timeoutMs;
   // Bounded force-termination fallback timer
   let forceExitTimer = setTimeout(() => {
     timedOut = true;
@@ -673,10 +674,13 @@ const gracefulShutdown = async (
         await new Promise((resolve) => setTimeout(resolve, flushDelay));
       }
 
+      const remaining = Math.max(0, shutdownDeadline - Date.now());
+      const callDrain = drainDirectCalls(io, Math.min(Math.floor(timeoutMs / 2), remaining));
       io.disconnectSockets(true);
       if (io.engine && typeof io.engine.close === "function") {
         io.engine.close();
       }
+      if (!(await callDrain)) console.warn("Direct call history drain exceeded its shutdown budget.");
     }
 
     // 3. Await HTTP server drain completion
