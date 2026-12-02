@@ -49,6 +49,53 @@ const DIRECT_CALL_RING_MS = 35000;
 const activeDirectCalls = new Map(); // callId -> { callId, callerId, calleeId, status, callerSocketId, calleeSocketId, conversationId, createdAt, timeoutHandle }
 const userToDirectCall = new Map();  // userId -> callId
 
+const pendingDirectCallFinalizers = new Set();
+
+function finishDirectCall(io, call, {
+    reason, endedByUserId = null, event = "call:ended", eventReason = reason,
+    recipients = [call.callerId, call.calleeId].filter((id) => id !== endedByUserId),
+    pushReason = reason,
+}) {
+    if (activeDirectCalls.get(call.callId) !== call) return Promise.resolve();
+    clearTimeout(call.timeoutHandle);
+    activeDirectCalls.delete(call.callId);
+    for (const userId of [call.callerId, call.calleeId]) {
+        if (userToDirectCall.get(userId) === call.callId) userToDirectCall.delete(userId);
+    }
+    const room = `direct-call:${call.callId}`;
+    io.in(room).socketsLeave(room);
+
+    const finalizer = (async () => {
+        for (const userId of recipients) {
+            io.to(`user:${userId}`).emit(event, { callId: call.callId, reason: eventReason });
+            sendCallCancelledPush({ calleeId: userId, callId: call.callId, reason: pushReason })
+                .catch((err) => console.error("[FCM] Call termination push error:", err));
+        }
+        await (call.acceptanceWrite || call.initiationWrite);
+        await recordCallEnded({ callId: call.callId, endReason: reason, endedByUserId, io });
+    })().catch((err) => console.error("Direct call finalization failed:", err));
+    pendingDirectCallFinalizers.add(finalizer);
+    finalizer.then(() => pendingDirectCallFinalizers.delete(finalizer));
+    return finalizer;
+}
+
+export async function drainDirectCalls(io, timeoutMs) {
+    for (const call of activeDirectCalls.values()) {
+        finishDirectCall(io, call, { reason: "server_restart" });
+    }
+    if (!pendingDirectCallFinalizers.size) return true;
+
+    let timer;
+    try {
+        return await Promise.race([
+            Promise.allSettled([...pendingDirectCallFinalizers]).then(() => true),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export const _resetInMemoryDirectCalls = () => {
     for (const call of activeDirectCalls.values()) {
         if (call.timeoutHandle) clearTimeout(call.timeoutHandle);
@@ -77,23 +124,7 @@ export const terminateUserActiveDirectCalls = (userId, reason = "moderation_acti
         return null;
     }
 
-    if (call.timeoutHandle) clearTimeout(call.timeoutHandle);
-
-    recordCallEnded({ callId, endReason: reason, io: ioInstance }).catch((err) =>
-        console.warn("Error finalizing call on termination:", err?.message)
-    );
-
-    const partnerId = call.callerId === userIdStr ? call.calleeId : call.callerId;
-    if (ioInstance && partnerId) {
-        ioInstance.to(`user:${partnerId}`).emit("direct_call:ended", {
-            callId,
-            reason,
-        });
-    }
-
-    userToDirectCall.delete(call.callerId);
-    userToDirectCall.delete(call.calleeId);
-    activeDirectCalls.delete(callId);
+    finishDirectCall(ioInstance, call, { reason, event: "direct_call:ended", endedByUserId: userIdStr });
     return call;
 };
 
@@ -183,7 +214,7 @@ export const broadcastPresenceUpdate = async (io, userId, isOnline, lastSeenAt =
 
 export const getIO = () => ioInstance;
 
-export const connectToSocket = (server) => {
+export const connectToSocket = (server, { isDraining = () => false } = {}) => {
     const io = new Server(server, {
         cors: corsOptions,
     });
@@ -1136,6 +1167,15 @@ export const connectToSocket = (server) => {
 
                 if (!socket.connected) return;
 
+                if (isDraining()) return rejectCall(ack, "SERVER_RESTARTING", "Server is restarting");
+                const previous = activeDirectCalls.get(userToDirectCall.get(socket.userId));
+                if (previous?.callerSocketId === socket.id && previous.calleeId === calleeId) {
+                    await previous.initiationWrite;
+                    if (!getLiveCall(previous.callId)) return rejectCall(ack, "CALL_NOT_FOUND", "Call already ended");
+                    if (typeof ack === "function") ack({ success: true, callId: previous.callId });
+                    return;
+                }
+
                 // Busy Check: Is the recipient already in another direct call session?
                 if (userToDirectCall.has(calleeId)) {
                     const existingCallId = userToDirectCall.get(calleeId);
@@ -1148,48 +1188,23 @@ export const connectToSocket = (server) => {
                     }
                 }
 
-                // Clean up previous caller session if any was left hanging
-                if (userToDirectCall.has(socket.userId)) {
-                    const prevCallId = userToDirectCall.get(socket.userId);
-                    const prevCall = activeDirectCalls.get(prevCallId);
-                    if (prevCall && prevCall.callerSocketId !== socket.id) {
+                if (previous) {
+                    if (previous.callerSocketId !== socket.id) {
                         if (typeof ack === "function") ack({ success: false, code: "USER_BUSY", message: "You already have an active call." });
                         return;
                     }
-                    if (prevCall) {
-                        if (prevCall.timeoutHandle) clearTimeout(prevCall.timeoutHandle);
-                        activeDirectCalls.delete(prevCallId);
-                        userToDirectCall.delete(prevCall.callerId);
-                        userToDirectCall.delete(prevCall.calleeId);
-                        (prevCall.acceptanceWrite || prevCall.initiationWrite)
-                            .then(() => recordCallEnded({ callId: prevCallId, endReason: "cancelled", io }))
-                            .catch(() => {});
-                    }
+                    finishDirectCall(io, previous, { reason: "cancelled", endedByUserId: socket.userId });
                 }
 
                 const callId = `call_${crypto.randomUUID()}`;
                 // Set ringing timeout
-                const timeoutHandle = setTimeout(async () => {
+                const timeoutHandle = setTimeout(() => {
                     const call = activeDirectCalls.get(callId);
-                    if (call && call.status === "ringing") {
-                        call.status = "ended";
-                        activeDirectCalls.delete(callId);
-                        userToDirectCall.delete(call.callerId);
-                        userToDirectCall.delete(call.calleeId);
-
-                        await call.initiationWrite;
-                        await recordCallEnded({ callId, endReason: "timeout", io });
-
-                        io.to(`user:${call.callerId}`).emit("call:no-answer", { callId, reason: "timeout" });
-                        io.to(`user:${call.calleeId}`).emit("call:ended", { callId, reason: "timeout" });
-
-                        // Dismiss incoming call notification / alert missed call on callee device
-                        sendCallCancelledPush({
-                            calleeId: call.calleeId,
-                            callId,
-                            reason: "missed",
-                        }).catch((err) => console.error("[FCM] Call timeout push error:", err));
-                    }
+                    if (call?.status !== "ringing") return;
+                    io.to(`user:${call.callerId}`).emit("call:no-answer", { callId, reason: "timeout" });
+                    finishDirectCall(io, call, {
+                        reason: "timeout", recipients: [call.calleeId], pushReason: "missed",
+                    });
                 }, DIRECT_CALL_RING_MS);
 
                 const callSession = {
@@ -1263,39 +1278,45 @@ export const connectToSocket = (server) => {
             (socket.userId === call.callerId && socket.id === call.callerSocketId) ||
             (socket.userId === call.calleeId && socket.id === call.calleeSocketId);
 
-        const rejectCall = (ack, code, message, emit = true) => {
-            if (emit) socket.emit("call:error", { code, message });
+        const rejectCall = (ack, code, message, emit = true, callId) => {
+            if (emit) socket.emit("call:error", { code, message, ...(callId ? { callId } : {}) });
             if (typeof ack === "function") ack({ success: false, code, message });
         };
 
         socket.on("call:accept", async (data, ack) => {
-            const call = getLiveCall(data?.callId);
-            if (call?.status !== "ringing") {
-                return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended");
-            }
-            if (socket.userId !== call.calleeId) {
-                return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to accept this call");
+            const callId = data?.callId;
+            if (isDraining()) return rejectCall(ack, "SERVER_RESTARTING", "Server is restarting", true, callId);
+            const call = getLiveCall(callId);
+            if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended", true, callId);
+            if (socket.userId !== call.calleeId ||
+                (call.status === "connected" && call.calleeSocketId !== socket.id)) {
+                return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to accept this call", true, callId);
             }
 
-            clearTimeout(call.timeoutHandle);
-            call.status = "connected";
-            call.calleeSocketId = socket.id;
-            socket.join(`direct-call:${call.callId}`);
+            const firstAcceptance = call.status === "ringing";
+            if (firstAcceptance) {
+                clearTimeout(call.timeoutHandle);
+                call.status = "connected";
+                call.calleeSocketId = socket.id;
+                socket.join(`direct-call:${callId}`);
+                call.acceptanceWrite = call.initiationWrite.then(() => recordCallAccepted({ callId }));
+            }
 
-            call.acceptanceWrite = call.initiationWrite.then(() => recordCallAccepted({ callId: call.callId }));
             await call.acceptanceWrite;
-            if (activeDirectCalls.get(call.callId) !== call) {
-                return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended");
+            if (activeDirectCalls.get(callId) !== call) {
+                return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", true, callId);
             }
-
-            io.to(call.callerSocketId).emit("call:accepted", { callId: call.callId, calleeId: socket.userId });
-            if (typeof ack === "function") ack({ success: true, callId: call.callId });
+            if (firstAcceptance) {
+                io.to(call.callerSocketId).emit("call:accepted", { callId, calleeId: socket.userId });
+            }
+            if (typeof ack === "function") ack({ success: true, callId });
         });
 
         socket.on("call:join", (data, ack) => {
-            const call = getLiveCall(data?.callId);
-            if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended");
-            if (!isCallOwner(call)) return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to join this call");
+            const callId = data?.callId;
+            const call = getLiveCall(callId);
+            if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended", true, callId);
+            if (!isCallOwner(call)) return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to join this call", true, callId);
 
             const roomName = `direct-call:${call.callId}`;
             socket.join(roomName);
@@ -1306,26 +1327,26 @@ export const connectToSocket = (server) => {
         socket.on("call:signal", async (data, ack) => {
             const { callId, targetUserId, signal } = data || {};
             if (!targetUserId || !signal) {
-                return rejectCall(ack, "INVALID_SIGNAL", "Target user ID and signal payload required");
+                return rejectCall(ack, "INVALID_SIGNAL", "Target user ID and signal payload required", true, callId);
             }
             const call = getLiveCall(callId);
-            if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended");
+            if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended", true, callId);
 
             const fromCaller = socket.userId === call.callerId;
             const partnerId = fromCaller ? call.calleeId : call.callerId;
             if (!isCallOwner(call) || targetUserId !== partnerId) {
-                return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized for this call session");
+                return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized for this call session", true, callId);
             }
             if (call.status !== "connected") {
-                return rejectCall(ack, "CALL_NOT_CONNECTED", "Call has not been accepted");
+                return rejectCall(ack, "CALL_NOT_CONNECTED", "Call has not been accepted", true, callId);
             }
 
             try {
                 const userPair = Match.getCanonicalPair(call.callerId, call.calleeId);
                 const activeMatch = await Match.findOne({ userPair, status: "active" });
-                if (!activeMatch) return rejectCall(ack, "CALL_UNAUTHORIZED", "Signaling requires an active connection");
+                if (!activeMatch) return rejectCall(ack, "CALL_UNAUTHORIZED", "Signaling requires an active connection", true, callId);
                 if (getLiveCall(callId) !== call) {
-                    return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended");
+                    return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", true, callId);
                 }
 
                 const partnerSocketId = fromCaller ? call.calleeSocketId : call.callerSocketId;
@@ -1333,32 +1354,16 @@ export const connectToSocket = (server) => {
                 if (typeof ack === "function") ack({ success: true });
             } catch (e) {
                 console.error("Socket call:signal error:", e);
-                rejectCall(ack, "CALL_SIGNAL_FAILED", "Failed to forward signal");
+                rejectCall(ack, "CALL_SIGNAL_FAILED", "Failed to forward signal", true, callId);
             }
         });
-
-        const finishDirectCall = async (call, reason, event, eventReason = reason) => {
-            clearTimeout(call.timeoutHandle);
-            activeDirectCalls.delete(call.callId);
-            for (const userId of [call.callerId, call.calleeId]) {
-                if (userToDirectCall.get(userId) === call.callId) userToDirectCall.delete(userId);
-            }
-            io.in(`direct-call:${call.callId}`).socketsLeave(`direct-call:${call.callId}`);
-
-            await (call.acceptanceWrite || call.initiationWrite);
-            await recordCallEnded({ callId: call.callId, endReason: reason, endedByUserId: socket.userId, io });
-            const partnerId = socket.userId === call.callerId ? call.calleeId : call.callerId;
-            io.to(`user:${partnerId}`).emit(event, { callId: call.callId, reason: eventReason });
-            sendCallCancelledPush({ calleeId: partnerId, callId: call.callId, reason })
-                .catch((err) => console.error("[FCM] Call termination push error:", err));
-        };
 
         socket.on("call:end", async (data, ack) => {
             const call = getLiveCall(data?.callId);
             if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended", false);
             if (!isCallOwner(call)) return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to end this call", false);
 
-            await finishDirectCall(call, "ended_by_partner", "call:ended");
+            await finishDirectCall(io, call, { reason: "ended_by_partner", endedByUserId: socket.userId });
             if (typeof ack === "function") ack({ success: true });
         });
 
@@ -1371,7 +1376,9 @@ export const connectToSocket = (server) => {
                 return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to decline this call", false);
             }
 
-            await finishDirectCall(call, "declined", "call:declined", "declined_by_partner");
+            await finishDirectCall(io, call, {
+                reason: "declined", endedByUserId: socket.userId, event: "call:declined", eventReason: "declined_by_partner",
+            });
             if (typeof ack === "function") ack({ success: true });
         });
 
@@ -1396,7 +1403,7 @@ export const connectToSocket = (server) => {
             // Only the socket bound to this participant can end the call on disconnect.
             const call = activeDirectCalls.get(userToDirectCall.get(socket.userId));
             if (call && isCallOwner(call)) {
-                await finishDirectCall(call, "partner_disconnected", "call:ended");
+                await finishDirectCall(io, call, { reason: "partner_disconnected", endedByUserId: socket.userId });
             }
         });
     });
