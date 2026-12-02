@@ -130,11 +130,14 @@ export const getIceServers = async (req, res) => {
         const userId = req.user?._id ? req.user._id.toString() : undefined;
         const config = getIceServersConfig(userId);
 
+        res.set("Cache-Control", "no-store");
         return res.status(httpStatus.OK).json({
             success: true,
             iceServers: config.iceServers,
             iceTransportPolicy: config.iceTransportPolicy,
             hasTurn: config.hasTurn,
+            turnCredentialsExpireAt: config.turnCredentialsExpireAt,
+            serverTime: Date.now(),
         });
     } catch (err) {
         console.error("[WebRTC Controller] getIceServers error:", err.message);
