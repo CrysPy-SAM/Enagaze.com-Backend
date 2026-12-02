@@ -5,6 +5,7 @@ import { initializeApp, cert, deleteApp, getApps } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
 import {
     initFirebaseAdmin,
+    buildIncomingCallPush,
     sendIncomingCallPush,
     sendCallCancelledPush,
     sendChatMessagePush,
@@ -86,6 +87,20 @@ describe("Firebase Admin SDK & FCM Service Unit Tests", () => {
         const app = initFirebaseAdmin();
         // Without real credentials configured in test env, it should not throw and return null or existing app
         assert.ok(app === null || typeof app === "object");
+    });
+
+    it("limits FCM lifespan to the remaining server deadline for all device tokens", () => {
+        const expiresAt = 35000;
+        const input = { tokens: ["phone", "tablet"], callId: "call_fixture", callType: "audio", expiresAt };
+        const payload = buildIncomingCallPush(input, 28000);
+        assert.deepEqual(payload.tokens, input.tokens);
+        assert.equal(payload.data.callId, input.callId);
+        assert.equal(payload.data.callType, "audio");
+        assert.equal(payload.data.expiresAt, "35000");
+        assert.equal(payload.data.timestamp, "28000");
+        assert.equal(payload.android.ttl, 7000);
+        assert.equal(buildIncomingCallPush(input, expiresAt), null);
+        assert.equal(buildIncomingCallPush(input, expiresAt + 1000), null);
     });
 
     it("should gracefully handle mock push dispatch when no active tokens exist", async () => {
