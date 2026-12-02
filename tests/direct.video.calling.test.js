@@ -233,7 +233,7 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             const cancelled = eventOnce(callee, "call:ended");
             assert.equal((await command(caller, "call:end", data)).success, true);
             assert.equal((await cancelled).callId, data.callId);
-            for (const event of ["call:join", "call:accept", "call:signal", "call:end", "call:decline"]) {
+            for (const event of ["call:check-ringing", "call:join", "call:accept", "call:signal", "call:end", "call:decline"]) {
                 assert.equal((await command(callee, event, signalData)).code, "CALL_NOT_FOUND");
             }
         });
@@ -245,6 +245,7 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             const realNow = Date.now;
             const clock = t.mock.method(Date, "now", () => realNow() + 36000);
             try {
+                assert.equal((await command(callee, "call:check-ringing", data)).code, "CALL_NOT_FOUND");
                 assert.equal((await command(callee, "call:accept", data)).code, "CALL_NOT_FOUND");
                 assert.equal((await command(caller, "call:join", data)).code, "CALL_NOT_FOUND");
             } finally {
@@ -259,12 +260,21 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             const data = await ring(caller);
             const replay = await command(caller, "call:initiate", { targetUserId: String(mockUserB._id) });
             assert.equal(replay.callId, data.callId);
+            assert.equal((await command(caller, "call:check-ringing", data)).code, "CALL_NOT_FOUND");
+            const check = await command(callee, "call:check-ringing", data);
+            assert.equal(check.callId, data.callId);
+            assert.ok(check.expiresAt > check.serverTime && check.expiresAt - check.serverTime <= 35000);
+            const otherDismissed = eventOnce(otherDevice, "call:ringing-ended");
+            const ownerDismissed = [];
+            callee.on("call:ringing-ended", (event) => ownerDismissed.push(event));
             const accepted = [];
             caller.on("call:accepted", (event) => accepted.push(event.callId));
             assert.equal((await command(callee, "call:accept", data)).success, true);
             assert.equal((await command(callee, "call:accept", data)).success, true);
             assert.equal((await command(otherDevice, "call:accept", data)).code, "CALL_UNAUTHORIZED");
             await command(caller, "call:join", data);
+            assert.deepEqual(await otherDismissed, { ...data, reason: "accepted" });
+            assert.deepEqual(ownerDismissed, []);
             assert.deepEqual(accepted, [data.callId]);
         });
 
@@ -338,38 +348,43 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
     });
 
     describe("1. Connection Authorization on Call Initiation", () => {
-        it("initiates direct call when A and B have an established active connection", async () => {
-            const canonicalPair = Match.getCanonicalPair(mockUserA._id, mockUserB._id);
-            inMemoryMatches.push({
-                userPair: canonicalPair,
-                status: "active",
-                users: [mockUserA._id, mockUserB._id],
+        for (const callType of ["audio", "video"]) {
+            it("sends the authoritative deadline for an incoming " + callType + " call", async () => {
+                const canonicalPair = Match.getCanonicalPair(mockUserA._id, mockUserB._id);
+                inMemoryMatches.push({
+                    userPair: canonicalPair,
+                    status: "active",
+                    users: [mockUserA._id, mockUserB._id],
+                });
+
+                const { client: clientA } = await connectClient(port, tokenA);
+                const { client: clientB } = await connectClient(port, tokenB);
+
+                let incomingData = null;
+                clientB.on("call:incoming", (data) => {
+                    incomingData = data;
+                });
+
+                const initAck = await new Promise((res) => {
+                    clientA.emit("call:initiate", { targetUserId: mockUserB._id.toString(), callType }, res);
+                });
+
+                assert.equal(initAck.success, true);
+                assert.ok(initAck.callId);
+
+                await new Promise((r) => setTimeout(r, 80));
+                assert.ok(incomingData);
+                assert.equal(incomingData.callId, initAck.callId);
+                assert.equal(incomingData.caller._id, mockUserA._id.toString());
+                assert.equal(incomingData.caller.name, "Alice Adams");
+                assert.equal(incomingData.callType, callType);
+                assert.ok(incomingData.expiresAt > incomingData.serverTime);
+                assert.ok(incomingData.expiresAt - incomingData.serverTime <= 35000);
+
+                clientA.disconnect();
+                clientB.disconnect();
             });
-
-            const { client: clientA } = await connectClient(port, tokenA);
-            const { client: clientB } = await connectClient(port, tokenB);
-
-            let incomingData = null;
-            clientB.on("call:incoming", (data) => {
-                incomingData = data;
-            });
-
-            const initAck = await new Promise((res) => {
-                clientA.emit("call:initiate", { targetUserId: mockUserB._id.toString() }, res);
-            });
-
-            assert.equal(initAck.success, true);
-            assert.ok(initAck.callId);
-
-            await new Promise((r) => setTimeout(r, 80));
-            assert.ok(incomingData);
-            assert.equal(incomingData.callId, initAck.callId);
-            assert.equal(incomingData.caller._id, mockUserA._id.toString());
-            assert.equal(incomingData.caller.name, "Alice Adams");
-
-            clientA.disconnect();
-            clientB.disconnect();
-        });
+        }
 
         it("rejects direct call between unconnected users with CALL_UNAUTHORIZED", async () => {
             // No match between A and B
