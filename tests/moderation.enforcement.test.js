@@ -12,6 +12,7 @@ import { app } from "../src/app.js";
 import { User, evaluateAccountStatus } from "../src/models/user.model.js";
 import { Report, REPORT_ACTIONS } from "../src/models/report.model.js";
 import { getJwtSecret } from "../src/config/jwt.js";
+import { PHOTO_UPLOAD_TTL_SECONDS, sweepPhotoCleanup } from "../src/services/photoCleanup.service.js";
 import {
     connectToSocket,
     revokeUserSessions,
@@ -676,7 +677,7 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             adapter.clearAll();
         });
 
-        it("rejects confirmation when storage object contains disguised non-image data (magic byte failure)", async () => {
+        it("rejects disguised bytes and retries durable cleanup only after the photo is unreferenced", async (t) => {
             const userId = new mongoose.Types.ObjectId("65cbbbbbbbbbbbbbbbbb0001");
             const key = generatePhotoKey(userId, "image/png");
             const uploadToken = createUploadToken({
@@ -686,9 +687,54 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
                 maxSizeBytes: 5 * 1024 * 1024,
             });
 
-            // Put fake non-image binary payload (e.g. script/text disguised with image/png MIME)
-            const fakePayload = Buffer.from("<script>alert('xss')</script> This is not a real PNG image.");
-            await adapter.putObject(key, fakePayload, "image/png");
+            const now = Date.now();
+            t.mock.method(Date, "now", () => now);
+            const user = { _id: userId, photoCleanup: [], photos: [] };
+            const updateOne = t.mock.method(User.collection, "updateOne", async (filter, update) => {
+                assert.equal(String(filter._id), String(userId));
+                if (update.$push) {
+                    assert.deepEqual(filter["photoCleanup.key"], { $ne: key });
+                    const { key: savedKey, dueAt } = update.$push.photoCleanup;
+                    user.photoCleanup.push({ key: savedKey, dueAt });
+                } else if (update.$max) {
+                    assert.equal(filter["photoCleanup.key"], key);
+                    user.photoCleanup[0].dueAt = update.$max["photoCleanup.$[item].dueAt"];
+                } else {
+                    assert.deepEqual(update.$pull, { photoCleanup: { key } });
+                    user.photoCleanup = [];
+                }
+                return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+            });
+            const findById = t.mock.method(User, "findById", async () => {
+                assert.fail("Rejected uploads must not enter the photo confirmation write path");
+            });
+            t.mock.method(User, "find", (filter) => ({
+                select: () => ({
+                    limit: () => ({
+                        lean: async () => user.photoCleanup.some(
+                            (item) => item.dueAt <= filter["photoCleanup.dueAt"].$lte
+                        ) ? [user] : [],
+                    }),
+                }),
+            }));
+            t.mock.method(User, "exists", (filter) => ({
+                read: async (preference) => {
+                    assert.equal(preference, "primary");
+                    if (filter.photos) return user.photos.some((url) => filter.photos.test(url));
+                    assert.equal(String(filter._id), String(userId));
+                    return user.photoCleanup.some((item) => {
+                        const due = filter.photoCleanup.$elemMatch;
+                        return item.key === due.key && item.dueAt <= due.dueAt.$lte;
+                    });
+                },
+            }));
+            const deleteObject = adapter.deleteObject.bind(adapter);
+            let attempts = 0;
+            t.mock.method(adapter, "deleteObject", async (objectKey) => {
+                assert.equal(objectKey, key);
+                return ++attempts === 1 ? false : deleteObject(objectKey);
+            });
+            await adapter.putObject(key, Buffer.from("invalid PNG fixture"), "image/png");
 
             await assert.rejects(
                 async () => {
@@ -701,9 +747,38 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
                 }
             );
 
-            // Verify the malicious/invalid object was deleted from storage
-            const stillExists = await adapter.objectExists(key);
-            assert.equal(stillExists, false, "Invalid object MUST be deleted from storage");
+            const dueAt = new Date(now + PHOTO_UPLOAD_TTL_SECONDS * 1000);
+            assert.deepEqual(user.photoCleanup, [{ key, dueAt }]);
+            assert.equal(updateOne.mock.callCount(), 1);
+            assert.equal(findById.mock.callCount(), 0);
+            await sweepPhotoCleanup(adapter, new Date(dueAt.getTime() - 1));
+            assert.equal(attempts, 0);
+            assert.equal(await adapter.objectExists(key), true);
+
+            user.photos = [`/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`];
+            await sweepPhotoCleanup(adapter, dueAt);
+            assert.equal(attempts, 0);
+            assert.equal(await adapter.objectExists(key), true);
+            assert.equal(user.photoCleanup.length, 1);
+            assert.ok(user.photoCleanup[0].dueAt > dueAt);
+
+            user.photos = [];
+            const firstAttempt = user.photoCleanup[0].dueAt;
+            await sweepPhotoCleanup(adapter, firstAttempt);
+            assert.equal(attempts, 1);
+            assert.equal(await adapter.objectExists(key), true);
+            assert.equal(user.photoCleanup.length, 1);
+            const retryAt = user.photoCleanup[0].dueAt;
+            assert.ok(retryAt > firstAttempt);
+            await sweepPhotoCleanup(adapter, new Date(retryAt.getTime() - 1));
+            assert.equal(attempts, 1);
+
+            await sweepPhotoCleanup(adapter, retryAt);
+            assert.equal(attempts, 2);
+            assert.equal(await adapter.objectExists(key), false, "Retry must delete the invalid unreferenced object");
+            assert.deepEqual(user.photoCleanup, []);
+            await sweepPhotoCleanup(adapter, retryAt);
+            assert.equal(attempts, 2);
         });
 
         it("successfully confirms upload when binary bytes contain valid PNG magic bytes and dimensions", async () => {
