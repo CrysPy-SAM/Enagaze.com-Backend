@@ -88,7 +88,7 @@ export function generateEphemeralTurnCredentials(secret, userId = "engaze-member
  * 
  * @param {string} [userId]
  * @param {Object} [envOverride]
- * @returns {{ iceServers: Array<Object>, iceTransportPolicy: string, hasTurn: boolean }}
+ * @returns {{ iceServers: Array<Object>, iceTransportPolicy: string, hasTurn: boolean, turnCredentialsExpireAt: number | null }}
  */
 export function getIceServersConfig(userId, envOverride = process.env) {
     const env = envOverride || {};
@@ -106,6 +106,7 @@ export function getIceServersConfig(userId, envOverride = process.env) {
     // 2. TURN Servers
     const turnUrls = parseIceUrls(env.TURN_SERVER_URLS);
     let hasTurn = false;
+    let turnCredentialsExpireAt = null;
 
     if (turnUrls.length > 0) {
         if (env.TURN_SECRET) {
@@ -120,6 +121,7 @@ export function getIceServersConfig(userId, envOverride = process.env) {
                 username,
                 credential,
             });
+            turnCredentialsExpireAt = Number(username.split(":")[0]) * 1000;
             hasTurn = true;
         } else if (env.TURN_USERNAME && env.TURN_CREDENTIAL) {
             iceServers.push({
@@ -144,6 +146,7 @@ export function getIceServersConfig(userId, envOverride = process.env) {
         iceServers,
         iceTransportPolicy: policy,
         hasTurn,
+        turnCredentialsExpireAt,
     };
 }
 
