@@ -12,7 +12,7 @@ import {
     MINIMUM_LEGAL_AGE,
     MAXIMUM_VALID_AGE,
 } from "../src/services/eligibility.service.js";
-import { getJwtSecret, JWT_EXPIRES_IN } from "../src/config/jwt.js";
+import { getJwtSecret, getJwtExpirySeconds } from "../src/config/jwt.js";
 import discoveryRouter from "../src/routes/discovery.routes.js";
 import matchesRouter from "../src/routes/matches.routes.js";
 import chatRouter from "../src/routes/chat.routes.js";
@@ -388,7 +388,7 @@ describe("Age & Profile Eligibility Test Suite", () => {
         const validUserToken = jwt.sign(
             { id: "65cb11111111111111111111", username: "eligible_user" },
             getJwtSecret(),
-            { expiresIn: JWT_EXPIRES_IN }
+            { expiresIn: getJwtExpirySeconds() }
         );
 
         beforeEach(() => {
