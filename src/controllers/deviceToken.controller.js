@@ -56,8 +56,8 @@ export const unregisterDeviceToken = async (req, res) => {
     try {
         const { token } = req.body || {};
 
-        if (token && typeof token === "string") {
-            await DeviceToken.deactivateToken(token.trim());
+        if (req.user?._id && typeof token === "string" && token.trim()) {
+            await DeviceToken.deactivateToken(token.trim(), req.user._id);
         }
 
         return res.status(httpStatus.OK).json({
