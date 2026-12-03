@@ -448,6 +448,9 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
 
             assert.ok(capturedQuery);
             assert.strictEqual(capturedQuery.isProfileComplete, true);
+            assert.deepEqual(capturedQuery.$or[0], { status: { $nin: ["banned", "suspended"] } });
+            assert.equal(capturedQuery.$or[1].status, "suspended");
+            assert.ok(capturedQuery.$or[1].suspensionExpiresAt.$lte instanceof Date);
             const excluded = capturedQuery._id.$nin.map((id) => id.toString());
             assert.ok(excluded.includes(userAId.toString()), "Self must be excluded");
             assert.ok(excluded.includes(swipedTargetId.toString()), "Swiped user must be excluded");
