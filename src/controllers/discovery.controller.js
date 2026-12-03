@@ -1,6 +1,6 @@
 import httpStatus from "http-status";
 import mongoose from "mongoose";
-import { User } from "../models/user.model.js";
+import { User, evaluateAccountStatus } from "../models/user.model.js";
 import { Swipe } from "../models/swipe.model.js";
 import { Match } from "../models/match.model.js";
 import { Block } from "../models/block.model.js";
@@ -87,6 +87,10 @@ const getDiscoveryProfiles = async (req, res) => {
         const query = {
             isProfileComplete: true,
             dob: { $gte: earliestEligibleDob, $lte: latestEligibleDob },
+            $or: [
+                { status: { $nin: ["banned", "suspended"] } },
+                { status: "suspended", suspensionExpiresAt: { $lte: now } },
+            ],
         };
 
         if (cursor) {
@@ -710,7 +714,7 @@ const getLikesYou = async (req, res) => {
                     User.find({
                         _id: { $in: batchCandidateIds },
                         isProfileComplete: true,
-                    }).select("name dob gender bio photos interests isProfileComplete")
+                    }).select("name dob gender bio photos interests isProfileComplete status suspensionExpiresAt")
                 );
 
                 const userMap = new Map((userDocs || []).map((u) => [u._id.toString(), u]));
@@ -718,7 +722,7 @@ const getLikesYou = async (req, res) => {
                 for (const candidateId of batchCandidateIds) {
                     const idStr = candidateId.toString();
                     const userDoc = userMap.get(idStr);
-                    if (!userDoc) continue;
+                    if (!evaluateAccountStatus(userDoc).allowed) continue;
 
                     const eligibility = checkUserEligibility(userDoc);
                     if (!eligibility.isEligible) continue;
