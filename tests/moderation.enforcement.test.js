@@ -634,6 +634,26 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             assert.equal(mockUser.banReason, "Emergency ban");
         });
 
+        it("only permits administrators to reinstate staff accounts", async () => {
+            const moderatorId = String(new mongoose.Types.ObjectId());
+            const moderatorToken = makeTestToken({ id: moderatorId, username: "moderator_fixture" });
+            const targetId = new mongoose.Types.ObjectId();
+            const target = { _id: targetId, username: "staff_fixture", role: "moderator",
+                status: "banned", save: async function () { return this; } };
+            User.findById = (id) => {
+                if (String(id) === adminId) return mockQuery({ _id: id, role: "admin", status: "active" });
+                if (String(id) === moderatorId) return mockQuery({ _id: id, role: "moderator", status: "active" });
+                return mockQuery(target);
+            };
+            const route = "/api/v1/moderation/users/" + targetId + "/reinstate";
+            const denied = await request(app).post(route).set("Authorization", "Bearer " + moderatorToken);
+            assert.equal(denied.status, 403);
+            assert.equal(target.status, "banned");
+            const allowed = await request(app).post(route).set("Authorization", "Bearer " + adminToken);
+            assert.equal(allowed.status, 200);
+            assert.equal(target.status, "active");
+        });
+
         it("POST /moderation/users/:id/reinstate restores user to active status", async () => {
             const targetId = new mongoose.Types.ObjectId("65cbaaaaaaaaaaaaaaaa0001");
             const mockUser = {
