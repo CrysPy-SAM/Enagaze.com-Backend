@@ -8,6 +8,7 @@ import mongoose from "mongoose";
 import { io as ioClient } from "socket.io-client";
 
 import { connectToSocket, drainDirectCalls, _resetInMemoryDirectCalls } from "../src/controllers/socketManager.js";
+import { blockUser, unmatch } from "../src/services/safety.service.js";
 import { getJwtSecret } from "../src/config/jwt.js";
 import { User } from "../src/models/user.model.js";
 import { Match } from "../src/models/match.model.js";
@@ -277,6 +278,34 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             assert.deepEqual(ownerDismissed, []);
             assert.deepEqual(accepted, [data.callId]);
         });
+
+        for (const action of ["block", "unmatch"]) {
+            it("ends the active direct call for both participants after " + action, async (t) => {
+                const caller = await open(t, tokenA);
+                const callee = await open(t, tokenB);
+                const data = await ring(caller);
+                assert.equal((await command(callee, "call:accept", data)).success, true);
+
+                const match = inMemoryMatches[0];
+                match._id = new mongoose.Types.ObjectId();
+                match.users = [mockUserA._id, mockUserB._id];
+                match.save = async () => {};
+                const gone = [eventOnce(caller, "call:ended"), eventOnce(callee, "call:ended")];
+                // Attach the rejection handler immediately so the regression fails cleanly
+                // even when there is no termination event.
+                const notifications = Promise.all(gone);
+                notifications.catch(() => {});
+                if (action === "block") {
+                    t.mock.method(Block, "findOneAndUpdate", async () => ({ blocker: calleeId, blocked: callerId }));
+                    await blockUser(calleeId, callerId);
+                } else {
+                    t.mock.method(Match, "findById", async () => match);
+                    await unmatch(calleeId, match._id);
+                }
+                for (const event of await notifications) assert.equal(event.callId, data.callId);
+                assert.equal((await command(caller, "call:end", data)).code, "CALL_NOT_FOUND");
+            });
+        }
 
         it("supersedes a ringing session through room cleanup and peer notification", async (t) => {
             const caller = await open(t, tokenA);
