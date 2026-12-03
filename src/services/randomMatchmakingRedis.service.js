@@ -256,10 +256,13 @@ end
  * Atomically deletes call session key and all peer index keys.
  */
 export const END_CALL_LUA = `
-for i = 1, #KEYS do
-    redis.call('DEL', KEYS[i])
+local removed = redis.call('DEL', KEYS[1])
+for i = 2, #KEYS do
+    if redis.call('GET', KEYS[i]) == ARGV[1] then
+        removed = removed + redis.call('DEL', KEYS[i])
+    end
 end
-return 1
+return removed
 `;
 
 // =============================================================================
@@ -803,11 +806,13 @@ export const endCallSessionRedis = async ({ callId, initiatorSocketId, reason, i
         if (peer.socketId) keysToDelete.push(socketCallKey(peer.socketId));
     }
 
-    await client.eval(
+    const removed = await client.eval(
         END_CALL_LUA,
         keysToDelete.length,
-        ...keysToDelete
+        ...keysToDelete,
+        callId
     );
+    if (!removed) return null;
 
     const roomName = `random-call:${callId}`;
 
