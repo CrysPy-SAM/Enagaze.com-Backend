@@ -27,9 +27,9 @@ const generateToken = (user) => {
 // 1. LOGIN
 // ==========================================
 const login = async (req, res) => {
-    const { username, password } = req.body;
+    const { username, password } = req.body || {};
 
-    if (!username || !password) {
+    if (typeof username !== "string" || !username.trim() || typeof password !== "string" || !password) {
         return res.status(httpStatus.BAD_REQUEST).json({
             success: false,
             message: "Username and password are required"
@@ -49,7 +49,7 @@ const login = async (req, res) => {
             user = await User.findOne({ username: normalizedUsername });
         }
 
-        if (!user) {
+        if (!user?.password) {
             return res.status(httpStatus.UNAUTHORIZED).json({
                 success: false,
                 message: "Invalid username or password"
@@ -106,9 +106,10 @@ const login = async (req, res) => {
 // 2. REGISTER
 // ==========================================
 const register = async (req, res) => {
-    const { name, username, password, dob } = req.body;
+    const { name, username, password, dob } = req.body || {};
 
-    if (!name || !username || !password) {
+    if (typeof name !== "string" || !name || typeof username !== "string" || !username ||
+        typeof password !== "string" || !password) {
         return res.status(httpStatus.BAD_REQUEST).json({
             success: false,
             message: "All fields (name, username, password) are required"
@@ -137,6 +138,10 @@ const register = async (req, res) => {
             success: false,
             message: "Password must be at least 6 characters long"
         });
+    }
+
+    if (Buffer.byteLength(password, "utf8") > 72) {
+        return res.status(httpStatus.BAD_REQUEST).json({ success: false, message: "Password must be at most 72 UTF-8 bytes" });
     }
 
     // Optional DOB validation during registration if provided
@@ -521,9 +526,9 @@ const generateUniqueUsername = async (candidate) => {
 // 6. GOOGLE AUTHENTICATION (LOGIN & SIGNUP)
 // ==========================================
 const googleLogin = async (req, res) => {
-    const { idToken } = req.body;
+    const { idToken } = req.body || {};
 
-    if (!idToken) {
+    if (typeof idToken !== "string" || !idToken.trim()) {
         return res.status(httpStatus.BAD_REQUEST).json({
             success: false,
             message: "Google ID token is required",
