@@ -1,3 +1,4 @@
+import { terminateUserRandomCallsAndQueues } from "../src/controllers/randomCallManager.js";
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
@@ -226,11 +227,12 @@ function createMockRedisClient({ status = "ready", failEval = false } = {}) {
 
         // 6. End Call
         if (script.includes("END_CALL_LUA") || script.includes("KEYS[i]")) {
-            for (const k of keys) {
-                strings.delete(k);
-                zsets.delete(k);
+            const [callKey, ...indexes] = keys;
+            let removed = Number(strings.delete(callKey));
+            for (const key of indexes) {
+                if (strings.get(key) === scriptArgs[0]) removed += Number(strings.delete(key));
             }
-            return 1;
+            return removed;
         }
 
         return 0;
@@ -507,6 +509,28 @@ describe("Phase 3C.2: Redis-Backed Distributed Random Matchmaking Suite", () => 
     // 4. Atomic Match Reservation & Race Guard
     // =========================================================================
     describe("Atomic Match Reservation & Race Guard", () => {
+        it("moderation clears queued entries and the active Redis call", async () => {
+            await enqueueUserRedis({ userId: mockUser1._id, socketId: "alice", userProfile: { name: "Alice" } });
+            const notified = [];
+            const io = {
+                sockets: { sockets: new Map([["alice", { connected: true, join() {}, leave() {} }]]) },
+                to: (target) => ({ emit: (event) => notified.push([target, event]) }),
+            };
+            await terminateUserRandomCallsAndQueues(mockUser1._id, io);
+            assert.equal(await isUserInQueueRedis(mockUser1._id), false);
+            await enqueueUserRedis({ userId: mockUser1._id, socketId: "alice", userProfile: { name: "Alice" } });
+            const call = await findAndReserveMatchRedis({
+                io, socket: { id: "bob", emit() {}, join() {} },
+                userId: mockUser2._id, userProfile: { name: "Bob" },
+            });
+            assert.ok(call.callId);
+            const prefix = validateMatchmakingRedisConfig().keyPrefix;
+            await mockRedis.set(prefix + ":socket_call:{bob}", "replacement-fixture");
+            await terminateUserRandomCallsAndQueues(mockUser1._id, io);
+            assert.equal(await getCallIdForUserRedis(mockUser2._id), null);
+            assert.equal(await getCallIdForSocketRedis("bob"), "replacement-fixture");
+            assert.ok(notified.some(([id, event]) => id === "bob" && event === "random:call-ended"));
+        });
         it("Requirement 13: Atomically reserves match and creates 2-peer callSession", async () => {
             // Alice queues
             await enqueueUserRedis({
