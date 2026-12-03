@@ -1,3 +1,4 @@
+import { User } from "../src/models/user.model.js";
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
@@ -510,7 +511,8 @@ describe("Prompt 11.1: Backend Startup, Health, Liveness & Readiness Suite", () 
             }
         });
 
-        it("gracefulShutdown drains active Socket.IO WebSocket connection without waiting for fallback timeout", async () => {
+        it("gracefulShutdown drains active Socket.IO WebSocket connection without waiting for fallback timeout", async (t) => {
+            t.mock.method(User, "findById", async () => ({ status: "active" }));
             app.set("port", 0);
             process.env.MONGO_URI = "mongodb://127.0.0.1:27017/test_db";
 
@@ -599,7 +601,8 @@ describe("Prompt 11.1: Backend Startup, Health, Liveness & Readiness Suite", () 
             }
         });
 
-        it("gracefulShutdown broadcasts server_restarting event with reconnect hints to connected Socket.IO clients", async () => {
+        it("gracefulShutdown broadcasts server_restarting event with reconnect hints to connected Socket.IO clients", async (t) => {
+            t.mock.method(User, "findById", async () => ({ status: "active" }));
             app.set("port", 0);
             process.env.MONGO_URI = "mongodb://127.0.0.1:27017/test_db";
 
