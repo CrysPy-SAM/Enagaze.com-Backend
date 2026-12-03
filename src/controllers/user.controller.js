@@ -6,7 +6,7 @@ import httpStatus from "http-status";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
-import { User, evaluateAccountStatus } from "../models/user.model.js";
+import { User, evaluateAccountStatus, resolveAuthenticationAccount } from "../models/user.model.js";
 import { getJwtSecret, getJwtExpirySeconds } from "../config/jwt.js";
 import { calculateExactAge, evaluateProfileCompleteness, checkUserEligibility } from "../services/eligibility.service.js";
 import { validatePublicPhotoUrl } from "../services/imageValidation.service.js";
@@ -64,6 +64,9 @@ const login = async (req, res) => {
             });
         }
 
+        user = await resolveAuthenticationAccount(user);
+        if (!user) return res.status(httpStatus.UNAUTHORIZED).json({ success: false, message: "Invalid username or password" });
+
         // Enforce account moderation status on login
         const accountStatus = evaluateAccountStatus(user);
         if (!accountStatus.allowed) {
@@ -79,12 +82,6 @@ const login = async (req, res) => {
             });
         }
 
-        if (accountStatus.wasExpired) {
-            user.status = "active";
-            user.suspensionExpiresAt = null;
-            user.suspensionReason = null;
-            await user.save();
-        }
 
         const token = generateToken(user);
 
@@ -568,6 +565,9 @@ const googleLogin = async (req, res) => {
         let user = await User.findOne({ googleId });
 
         if (user) {
+            user = await resolveAuthenticationAccount(user);
+            if (!user) return res.status(httpStatus.UNAUTHORIZED).json({ success: false, message: "User account no longer exists." });
+
             // Enforce account moderation status on Google login
             const accountStatus = evaluateAccountStatus(user);
             if (!accountStatus.allowed) {
@@ -583,12 +583,6 @@ const googleLogin = async (req, res) => {
                 });
             }
 
-            if (accountStatus.wasExpired) {
-                user.status = "active";
-                user.suspensionExpiresAt = null;
-                user.suspensionReason = null;
-                await user.save();
-            }
 
             const token = generateToken(user);
             if ((!user.photos || user.photos.length === 0) && picture) {
