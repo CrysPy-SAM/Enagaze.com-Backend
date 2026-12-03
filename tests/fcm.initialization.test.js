@@ -1,3 +1,5 @@
+import { unregisterDeviceToken } from "../src/controllers/deviceToken.controller.js";
+import { DeviceToken } from "../src/models/deviceToken.model.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -12,6 +14,14 @@ import {
 } from "../src/services/fcm.service.js";
 
 describe("Firebase Admin SDK & FCM Service Unit Tests", () => {
+    it("scopes user-initiated push token deactivation to the authenticated owner", async (t) => {
+        const actor = "507f1f77bcf86cd799439011";
+        const update = t.mock.method(DeviceToken, "findOneAndUpdate", async () => null);
+        const response = { status(code) { assert.equal(code, 200); return this; }, json(body) { assert.equal(body.success, true); } };
+        await unregisterDeviceToken({ user: { _id: actor }, body: { token: "fixture-token" } }, response);
+        assert.deepEqual(update.mock.calls[0].arguments[0], { token: "fixture-token", userId: actor });
+    });
+
     it("should verify that firebase-admin/app exports cert and initializeApp", () => {
         assert.equal(typeof cert, "function", "cert must be an exported function");
         assert.equal(typeof initializeApp, "function", "initializeApp must be an exported function");
