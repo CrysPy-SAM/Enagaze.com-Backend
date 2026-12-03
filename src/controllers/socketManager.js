@@ -139,6 +139,21 @@ export const terminateUserActiveDirectCalls = (userId, reason = "moderation_acti
     return call;
 };
 
+// A relationship change must close only the call shared by its two participants.
+export function terminateDirectCallBetweenUsers(userId, partnerId) {
+    if (!ioInstance || !userId || !partnerId) return;
+    const actor = userId.toString();
+    const partner = partnerId.toString();
+    const call = activeDirectCalls.get(userToDirectCall.get(actor));
+    if (!call || !(
+        (call.callerId === actor && call.calleeId === partner) ||
+        (call.calleeId === actor && call.callerId === partner)
+    )) return;
+
+    const reason = call.status === "ringing" ? "cancelled" : "ended_by_partner";
+    finishDirectCall(ioInstance, call, { reason });
+}
+
 /**
  * Revokes all active sessions, calls, queues, and connected sockets for a moderated user.
  *
