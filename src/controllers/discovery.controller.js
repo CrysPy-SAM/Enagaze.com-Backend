@@ -644,7 +644,7 @@ const getLikesYou = async (req, res) => {
         };
 
         // 5. Streaming database batch-fetch and candidate evaluation
-        // Evaluates incoming likes in bounded batches (BATCH_SIZE = 100) using the compound index { toUser: 1, action: 1, createdAt: -1, _id: -1 }.
+        // Evaluates incoming likes in bounded batches. The schema indexes the recipient and action filter.
         // Candidate profiles are streamed and evaluated per batch so that full profile trees are never accumulated in memory.
         const BATCH_SIZE = 100;
         let currentSwipeSkip = 0;
@@ -723,14 +723,11 @@ const getLikesYou = async (req, res) => {
                     const eligibility = checkUserEligibility(userDoc);
                     if (!eligibility.isEligible) continue;
 
-                    const publicProfile = toPublicProfile(userDoc);
-                    if (!publicProfile) continue;
-
                     totalEligible++;
 
                     if (totalEligible > targetSkip && validProfiles.length < limit) {
                         validProfiles.push({
-                            ...publicProfile,
+                            ...toPublicProfile(userDoc),
                             likedAt: batchTimestampMap.get(idStr) || null,
                         });
                     }
