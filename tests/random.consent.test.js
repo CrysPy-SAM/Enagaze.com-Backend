@@ -6,7 +6,7 @@ import jwt from "jsonwebtoken";
 import { io as ioClient } from "socket.io-client";
 
 import { connectToSocket } from "../src/controllers/socketManager.js";
-import { _testing as randomTesting } from "../src/controllers/randomCallManager.js";
+import { matchOrQueueUser, _testing as randomTesting } from "../src/controllers/randomCallManager.js";
 import { _testingRateLimits } from "../src/utils/socketValidator.js";
 import { getJwtSecret } from "../src/config/jwt.js";
 import { User } from "../src/models/user.model.js";
@@ -118,6 +118,39 @@ describe("Prompt 7: Random Video Consent, Readiness & Media Exposure Gate Suite"
             _testingRateLimits.clear();
         }
     });
+
+    it("reserves only one call when concurrent local searches overlap", async (t) => {
+        const peer = (id, userId) => ({ id, userId, connected: true, emit() {}, join() {} });
+        const a = peer("a", mockUserA._id);
+        const b = peer("b", mockUserB._id);
+        const c = peer("c", mockUserOutsider._id);
+        const io = { sockets: { sockets: new Map([a, b, c].map(s => [s.id, s])) }, to: () => ({ emit() {} }) };
+        let entered, resume;
+        const paused = new Promise(resolve => { entered = resolve; });
+        t.mock.method(Block, "isBlockedBidirectional", async (actor, candidate) => {
+            if (actor === b.userId) return true;
+            if (actor === c.userId && candidate === a.userId) {
+                entered();
+                await new Promise(resolve => { resume = resolve; });
+            }
+            return false;
+        });
+        await matchOrQueueUser(io, a);
+        await matchOrQueueUser(io, b);
+        let firstAck;
+        const first = matchOrQueueUser(io, c, (ack) => { firstAck = ack; });
+        await paused;
+        try {
+            await matchOrQueueUser(io, c);
+        } finally {
+            resume();
+        }
+        await first;
+        assert.equal(firstAck.code, "USER_BUSY");
+        assert.equal(randomTesting.getActiveCalls().size, 1);
+        assert.deepEqual(randomTesting.getQueue().map(item => item.userId), [a.userId]);
+    });
+
 
     afterEach(() => {
         randomTesting.clearAll();
