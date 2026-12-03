@@ -149,7 +149,7 @@ export async function matchOrQueueUser(io, socket, ack) {
 
         // Verify candidate socket is still connected
         const candidateSocket = io.sockets.sockets.get(nextInLine.socketId);
-        if (candidateSocket && candidateSocket.connected) {
+        if (candidateSocket?.connected && !userToCall.has(nextInLine.userId)) {
             // Verify candidate user remains eligible
             const candUser = await User.findById(nextInLine.userId).select("name dob gender bio photos interests isProfileComplete");
             const candElig = checkUserEligibility(candUser);
@@ -175,7 +175,19 @@ export async function matchOrQueueUser(io, socket, ack) {
         matchmakingQueue.unshift(...skippedCandidates);
     }
 
+    // Candidate checks await the database. Commit the reservation only if
+    // both participants are still available when control returns.
+    const waitingSocket = candidate && io.sockets.sockets.get(candidate.socketId);
+    if (!socket.connected || userToCall.has(userIdStr)) {
+        if (waitingSocket?.connected && !userToCall.has(candidate.userId) &&
+            !isUserInQueue(candidate.socketId, candidate.userId)) matchmakingQueue.unshift(candidate);
+        if (typeof ack === "function") ack({ success: false, code: "USER_BUSY" });
+        return;
+    }
+    if (!waitingSocket?.connected || userToCall.has(candidate?.userId)) candidate = null;
+    removeFromQueue(socket.id, userIdStr);
     if (candidate) {
+        removeFromQueue(candidate.socketId, candidate.userId);
         // MATCH FOUND! Atomically create private 2-person call session
         const callId = `call_${crypto.randomUUID()}`;
         const roomName = `random-call:${callId}`;
@@ -1114,7 +1126,7 @@ export async function terminateUserRandomCallsAndQueues(userId, io) {
     // 2. Remove from Redis matchmaking queue if enabled
     if (isMatchmakingRedisEnabled()) {
         try {
-            await dequeueUserRedis(userStr);
+            await dequeueUserRedis({ userId: userStr });
         } catch (err) {
             console.warn("Failed to dequeue user from Redis during revocation:", err?.message);
         }
@@ -1131,7 +1143,7 @@ export async function terminateUserRandomCallsAndQueues(userId, io) {
         try {
             const redisCallId = await getCallIdForUserRedis(userStr);
             if (redisCallId) {
-                await endCallSessionRedis(redisCallId, "moderation_action");
+                await endCallSessionRedis({ callId: redisCallId, reason: "moderation_action", io });
             }
         } catch (err) {
             console.warn("Failed to terminate Redis call during revocation:", err?.message);
