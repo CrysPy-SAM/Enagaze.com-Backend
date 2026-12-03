@@ -379,6 +379,31 @@ describe("Prompt 10: Complete Matching, Likes, Notifications & Real-Time Chat Su
             clientB.disconnect();
         });
 
+        it("serializes only the requested Likes You page and preserves the eligible total", async (t) => {
+            const serialized = [];
+            const candidates = [mockUserA, mockUserC];
+            for (const user of candidates) {
+                const entry = userMap[user._id.toString()];
+                entry.toObject = function () {
+                    serialized.push(String(this._id));
+                    return this;
+                };
+                t.after(() => { delete entry.toObject; });
+                inMemorySwipes.push({ fromUser: user._id, toUser: mockUserB._id, action: "like", createdAt: new Date() });
+            }
+
+            const response = await request(app)
+                .get("/api/v1/matches/likes-you?page=2&limit=1")
+                .set("Authorization", `Bearer ${tokenB}`);
+
+            assert.equal(response.status, 200);
+            const expectedId = String(mockUserC._id);
+            assert.deepEqual(response.body.profiles.map(profile => profile._id), [expectedId]);
+            assert.equal(response.body.pagination.total, 2);
+            assert.equal(response.body.pagination.hasMore, false);
+            assert.deepEqual(serialized, [expectedId]);
+        });
+
         it("User A appears in User B's 'Likes You' feed with accurate public profile and timestamp", async () => {
             // User A likes User B
             await request(app)
