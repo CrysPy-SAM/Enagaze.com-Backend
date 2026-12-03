@@ -1,3 +1,4 @@
+import { OAuth2Client } from "google-auth-library";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
@@ -233,12 +234,10 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             assert.match(res.body.message, /temporarily suspended/i);
         });
 
-        it("automatically reinstates expired suspended user and permits access with 200 OK", async () => {
+        it("automatically reinstates expired suspended user and permits access with 200 OK", async (t) => {
             const userId = new mongoose.Types.ObjectId("65cb00000000000000000004");
             const token = makeTestToken({ id: userId.toString(), username: "expired_suspension_user" });
             const past = new Date(Date.now() - 3600 * 1000);
-            let saved = false;
-
             const userState = {
                 _id: userId,
                 name: "Expired Suspended User",
@@ -246,13 +245,13 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
                 status: "suspended",
                 suspensionExpiresAt: past,
                 suspensionReason: "1 hour timeout",
-                save: async function () {
-                    saved = true;
-                    return this;
-                },
             };
 
             User.findById = (id) => mockQuery(userState);
+            t.mock.method(User, "findOneAndUpdate", (filter, update) => {
+                assert.deepEqual(filter, { _id: userId, status: "suspended", suspensionExpiresAt: past });
+                return mockQuery(Object.assign(userState, update.$set));
+            });
 
             const res = await request(app)
                 .get("/api/v1/users/profile/me")
@@ -323,7 +322,7 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             assert.equal(res.body.code, "ACCOUNT_SUSPENDED");
         });
 
-        it("permits login and auto-reinstates expired suspension with 200 OK", async () => {
+        it("permits login and auto-reinstates expired suspension with 200 OK", async (t) => {
             const hashedPassword = await bcrypt.hash("password123", 10);
             const past = new Date(Date.now() - 3600 * 1000);
             let saved = false;
@@ -344,6 +343,11 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             };
 
             User.findOne = async () => mockUser;
+            t.mock.method(User, "findOneAndUpdate", (filter, update) => {
+                assert.deepEqual(filter, { _id: mockUser._id, status: "suspended", suspensionExpiresAt: past });
+                saved = true;
+                return mockQuery(Object.assign(mockUser, update.$set));
+            });
 
             const res = await request(app)
                 .post("/api/v1/users/login")
@@ -357,6 +361,45 @@ describe("Security Phases 2-4: Account Moderation, Enforcement & Image Validatio
             assert.equal(mockUser.status, "active");
             assert.equal(saved, true);
         });
+    });
+
+    describe("Conditional expiry clearing during authentication", () => {
+        for (const flow of ["REST", "local", "Google"]) {
+            it("preserves a newer moderation decision during " + flow, async (t) => {
+                const past = new Date(Date.now() - 60000);
+                const expired = {
+                    _id: new mongoose.Types.ObjectId(), username: "race_fixture", status: "suspended",
+                    suspensionExpiresAt: past, password: await bcrypt.hash("fixture-password", 4),
+                };
+                let current = expired;
+                t.mock.method(User, "findById", () => mockQuery(current));
+                t.mock.method(User, "findOne", async () => expired);
+                t.mock.method(OAuth2Client.prototype, "verifyIdToken", async () => ({
+                    getPayload: () => ({ sub: "synthetic-google-subject" }),
+                }));
+                t.mock.method(User, "findOneAndUpdate", (filter) => {
+                    assert.deepEqual(filter, { _id: expired._id, status: "suspended", suspensionExpiresAt: past });
+                    current = { ...expired, status: flow === "local" ? "suspended" : "banned",
+                        suspensionExpiresAt: new Date(Date.now() + 60000) };
+                    return { select: async () => null };
+                });
+                let response;
+                if (flow === "REST") {
+                    response = await request(app).get("/api/v1/users/profile/me")
+                        .set("Authorization", "Bearer " + makeTestToken({ id: String(expired._id) }));
+                } else {
+                    const path = flow === "local" ? "login" : "google-login";
+                    response = await request(app).post("/api/v1/users/" + path).send(
+                        flow === "local" ? { username: expired.username, password: "fixture-password" }
+                            : { idToken: "synthetic-id-token" }
+                    );
+                }
+                assert.equal(response.status, 403, flow);
+                assert.equal(response.body.code, flow === "local" ? "ACCOUNT_SUSPENDED" : "ACCOUNT_BANNED");
+                assert.equal(response.body.token, undefined);
+                assert.equal(expired.status, "suspended");
+            });
+        }
     });
 
     // =========================================================================
