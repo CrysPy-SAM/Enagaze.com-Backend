@@ -88,6 +88,8 @@ processes. Expect active calls to end during a restart. Keep the API replica
 count at one until shared session state and a two-replica call test are in place.
 The optional BullMQ worker is a separate process and does not host calls.
 
+For direct-call updates, deploy the compatible API before distributing the Android build. Keep existing authenticated call commands available during mixed-version rollout. Modern notifications use the server deadline and an authenticated ringing check. Legacy timestamp-only pushes take the older acceptance path with a local time bound. Let outstanding ringing notifications age out before intentionally rolling the API back. See [the architecture document](CORE_SYSTEM_ARCHITECTURE.md) for the ICE recovery and deadline policies.
+
 ### 2.4 Explicit legacy username migration
 
 Before deploying to a database with unmigrated users, take the usual database
