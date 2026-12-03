@@ -386,6 +386,13 @@ export const reinstateUserHandler = async (req, res) => {
             });
         }
 
+        if (req.user?.role !== "admin" && ["admin", "moderator"].includes(targetUser.role)) {
+            return res.status(httpStatus.FORBIDDEN).json({
+                success: false,
+                message: "Access forbidden. Moderators cannot reinstate other staff members.",
+            });
+        }
+
         targetUser.status = "active";
         targetUser.suspensionExpiresAt = null;
         targetUser.suspensionReason = null;
