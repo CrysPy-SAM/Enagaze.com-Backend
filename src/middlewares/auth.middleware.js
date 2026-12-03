@@ -1,7 +1,7 @@
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import httpStatus from "http-status";
-import { User, evaluateAccountStatus } from "../models/user.model.js";
+import { User, evaluateAccountStatus, resolveAuthenticationAccount } from "../models/user.model.js";
 import { getJwtSecret } from "../config/jwt.js";
 
 const safeCompare = (provided, expected) => {
@@ -30,7 +30,7 @@ export const protect = async (req, res, next) => {
     try {
         const decoded = jwt.verify(token, getJwtSecret());
 
-        const user = await User.findById(decoded.id).select("-password");
+        const user = await resolveAuthenticationAccount(await User.findById(decoded.id).select("-password"));
         if (!user) {
             return res.status(httpStatus.UNAUTHORIZED).json({
                 success: false,
@@ -51,16 +51,6 @@ export const protect = async (req, res, next) => {
                 reason: accountStatus.reason,
                 expiresAt: accountStatus.expiresAt,
             });
-        }
-
-        // Auto-persist reinstatement if temporary suspension had expired
-        if (accountStatus.wasExpired) {
-            user.status = "active";
-            user.suspensionExpiresAt = null;
-            user.suspensionReason = null;
-            if (typeof user.save === "function") {
-                user.save().catch((saveErr) => console.warn("Failed to auto-reinstate expired user:", saveErr?.message));
-            }
         }
 
         req.user = user;
