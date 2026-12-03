@@ -376,6 +376,24 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             client.disconnect();
         });
 
+        it("disconnects an admitted socket when its JWT reaches expiry", async () => {
+            const token = makeTestToken({ id: String(socketUserId) }, { expiresIn: 2 });
+            const { client, error } = await connectSocketClient(port, { auth: { token } });
+            try {
+                assert.ifError(error);
+                const reason = await new Promise((resolve, reject) => {
+                    const timeout = setTimeout(() => reject(new Error("Socket remained connected after expiry")), 3000);
+                    client.once("disconnect", (reason) => {
+                        clearTimeout(timeout);
+                        resolve(reason);
+                    });
+                });
+                assert.equal(reason, "io server disconnect");
+            } finally {
+                client.disconnect();
+            }
+        });
+
         it("connects successfully when token is supplied in handshake headers.authorization", async () => {
             const { client, error } = await connectSocketClient(port, {
                 extraHeaders: {
