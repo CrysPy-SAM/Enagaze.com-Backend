@@ -265,30 +265,20 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 return next(new Error("Authentication error: Invalid token payload"));
             }
 
-            // Enforce account moderation status if real database is connected or User.findById is stubbed
-            const isRealDbConnected = Boolean(mongoose.connection?.readyState === 1 && mongoose.connection?.db);
-            const isModelStubbed = Boolean(User.findById && User.findById !== mongoose.Model.findById);
+            const testingWithFixture = process.env.NODE_ENV === "test" && User.findById !== mongoose.Model.findById;
+            if (mongoose.connection.readyState !== 1 && !testingWithFixture) {
+                return next(new Error("Authentication error: Account verification unavailable"));
+            }
 
-            if (isRealDbConnected || isModelStubbed) {
-                const userQuery = User.findById(decoded.id);
-                const user = typeof userQuery?.select === "function"
-                    ? await userQuery.select("status suspensionExpiresAt suspensionReason bannedAt banReason")
-                    : await userQuery;
+            const accountQuery = User.findById(decoded.id);
+            const user = typeof accountQuery?.select === "function"
+                ? await accountQuery.select("status suspensionExpiresAt suspensionReason bannedAt banReason")
+                : await accountQuery;
+            if (!user) return next(new Error("Authentication error: Account not found"));
 
-                if (user) {
-                    const accountStatus = evaluateAccountStatus(user);
-                    if (!accountStatus.allowed) {
-                        return next(new Error(`Authentication error: Account ${accountStatus.status}`));
-                    }
-                    if (accountStatus.wasExpired) {
-                        user.status = "active";
-                        user.suspensionExpiresAt = null;
-                        user.suspensionReason = null;
-                        if (typeof user.save === "function") {
-                            user.save().catch((saveErr) => console.warn("Failed to auto-reinstate socket user:", saveErr?.message));
-                        }
-                    }
-                }
+            const accountStatus = evaluateAccountStatus(user);
+            if (!accountStatus.allowed) {
+                return next(new Error(`Authentication error: Account ${accountStatus.status}`));
             }
 
             socket.userId = decoded.id.toString();
