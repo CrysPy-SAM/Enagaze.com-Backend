@@ -111,6 +111,19 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             else process.env.JWT_EXPIRES_IN = originalExpiry;
         });
 
+        it("rejects malformed authentication fields and oversized new passwords", async () => {
+            for (const [route, body] of [
+                ["login", { username: [], password: "example-password" }],
+                ["register", { name: {}, username: "valid_user", password: "example-password" }],
+                ["register", { name: "Example User", username: "valid_user", password: "\u00e9".repeat(37) }],
+                ["google-login", { idToken: [] }],
+            ]) {
+                const response = await request(app).post("/api/v1/users/" + route).send(body);
+                assert.equal(response.status, 400, route);
+                assert.equal(response.body.success, false);
+            }
+        });
+
         it("POST /login returns valid token, returns user without token, and does NOT save token to DB", async () => {
             const hashedPassword = await bcrypt.hash("Password123!", 10);
             let savedFields = null;
@@ -335,6 +348,7 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
         let port;
         const socketUserId = new mongoose.Types.ObjectId("65cb55555555555555555555");
         let validSocketToken;
+        const originalLookup = User.findById;
 
         before(async () => {
             const expressApp = express();
@@ -342,10 +356,12 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             ioServer = connectToSocket(server);
             await new Promise((res) => server.listen(0, "127.0.0.1", res));
             port = server.address().port;
+            User.findById = async (id) => String(id) === String(socketUserId) ? { status: "active" } : null;
             validSocketToken = makeTestToken({ id: socketUserId.toString(), username: "socket_tester" });
         });
 
         after(async () => {
+            User.findById = originalLookup;
             if (ioServer) ioServer.close();
             if (server) await new Promise((res) => server.close(res));
         });
@@ -381,6 +397,24 @@ describe("Batch 1: JWT Handling & Authentication Transport Security Suite", () =
             assert.ok(error, "Handshake MUST reject connection when token is only in query string");
             assert.match(error.message, /Authentication error: Token required/i);
             client.disconnect();
+        });
+
+        it("rejects a valid session token if the account is absent or verification unavailable", async () => {
+            const deleted = await connectSocketClient(port, {
+                auth: { token: makeTestToken({ id: String(new mongoose.Types.ObjectId()) }) },
+            });
+            deleted.client.disconnect();
+            assert.match(deleted.error?.message, /Account not found/);
+
+            const fixture = User.findById;
+            try {
+                User.findById = mongoose.Model.findById;
+                const offline = await connectSocketClient(port, { auth: { token: validSocketToken } });
+                offline.client.disconnect();
+                assert.match(offline.error?.message, /Account verification unavailable/);
+            } finally {
+                User.findById = fixture;
+            }
         });
 
         it("strictly REJECTS socket connection when no token is provided at all", async () => {
