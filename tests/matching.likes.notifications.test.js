@@ -379,6 +379,21 @@ describe("Prompt 10: Complete Matching, Likes, Notifications & Real-Time Chat Su
             clientB.disconnect();
         });
 
+        it("omits restricted Likes You candidates and excludes them from the total", async (t) => {
+            const restricted = userMap[String(mockUserA._id)];
+            const previous = restricted.status;
+            restricted.status = "banned";
+            t.after(() => { restricted.status = previous; });
+            for (const user of [mockUserA, mockUserC]) {
+                inMemorySwipes.push({ fromUser: user._id, toUser: mockUserB._id, action: "like", createdAt: new Date() });
+            }
+            const response = await request(app).get("/api/v1/matches/likes-you")
+                .set("Authorization", "Bearer " + tokenB);
+            assert.equal(response.status, 200);
+            assert.deepEqual(response.body.profiles.map(profile => profile._id), [String(mockUserC._id)]);
+            assert.equal(response.body.pagination.total, 1);
+        });
+
         it("serializes only the requested Likes You page and preserves the eligible total", async (t) => {
             const serialized = [];
             const candidates = [mockUserA, mockUserC];
