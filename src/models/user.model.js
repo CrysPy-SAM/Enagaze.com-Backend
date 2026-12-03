@@ -265,4 +265,16 @@ export function evaluateAccountStatus(user, referenceDate = new Date()) {
     };
 }
 
+// Only clear the suspension that was actually observed by the caller.
+export async function resolveAuthenticationAccount(user) {
+    if (!evaluateAccountStatus(user).wasExpired) return user;
+    const updated = await User.findOneAndUpdate(
+        { _id: user._id, status: "suspended", suspensionExpiresAt: user.suspensionExpiresAt },
+        { $set: { status: "active", suspensionExpiresAt: null, suspensionReason: null } },
+        { new: true }
+    ).select("-password");
+    if (updated) return updated;
+    return User.findById(user._id).select("-password");
+}
+
 export { User };
