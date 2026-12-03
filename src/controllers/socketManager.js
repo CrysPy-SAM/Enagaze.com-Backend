@@ -261,7 +261,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
         try {
             const decoded = jwt.verify(token, getJwtSecret());
-            if (!decoded || !decoded.id) {
+            if (!decoded?.id || !Number.isSafeInteger(decoded.exp) || !Number.isSafeInteger(decoded.exp * 1000)) {
                 return next(new Error("Authentication error: Invalid token payload"));
             }
 
@@ -281,6 +281,10 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 return next(new Error(`Authentication error: Account ${accountStatus.status}`));
             }
 
+            socket.data.authExpiresAt = decoded.exp * 1000;
+            if (socket.data.authExpiresAt <= Date.now()) {
+                return next(new Error("Authentication error: Invalid or expired token"));
+            }
             socket.userId = decoded.id.toString();
             socket.username = decoded.username || null;
             next();
@@ -294,17 +298,27 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
     ioInstance = io;
 
-    io.on("connection", async (socket) => {
-        // Automatically join authenticated user room for real-time delivery and match notifications
-        if (socket.userId) {
-            socket.join(`user:${socket.userId.toString()}`);
-            const wasOffline = await userConnected(socket.userId, socket.id);
-            if (wasOffline) {
-                broadcastPresenceUpdate(io, socket.userId, true).catch((err) => {
-                    console.error("Error broadcasting online presence:", err);
-                });
+    io.on("connection", (socket) => {
+        let presenceRegistration;
+        let expiryTimer;
+        const expireSession = () => {
+            if (!socket.connected) return;
+            const remaining = socket.data.authExpiresAt - Date.now();
+            if (remaining > 0) {
+                expiryTimer = setTimeout(expireSession, Math.min(remaining, 0x7fffffff));
+                expiryTimer.unref();
+                return;
             }
-        }
+            socket.disconnect(true);
+        };
+        socket.use((_packet, next) => {
+            if (Date.now() >= socket.data.authExpiresAt) {
+                clearTimeout(expiryTimer);
+                expireSession();
+                return;
+            }
+            next();
+        });
 
         // ==========================================
         // 1. RANDOM 1-TO-1 VIDEO MATCHMAKING EVENTS
@@ -1419,11 +1433,19 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
         });
 
         socket.on("disconnect", async () => {
+            clearTimeout(expiryTimer);
             // Clean up rate limits on socket disconnect
             clearSocketRateLimits(socket.id);
 
+            // Release signaling ownership before waiting for presence I/O.
+            const call = activeDirectCalls.get(userToDirectCall.get(socket.userId));
+            if (call && isCallOwner(call)) {
+                finishDirectCall(io, call, { reason: "partner_disconnected", endedByUserId: socket.userId });
+            }
+
             // Handle presence tracking with disconnect grace period
             if (socket.userId) {
+                await presenceRegistration;
                 await userDisconnected(socket.userId, socket.id, async (lastSeenAt) => {
                     try {
                         if (mongoose.connection?.readyState === 1) {
@@ -1436,12 +1458,17 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 });
             }
 
-            // Only the socket bound to this participant can end the call on disconnect.
-            const call = activeDirectCalls.get(userToDirectCall.get(socket.userId));
-            if (call && isCallOwner(call)) {
-                await finishDirectCall(io, call, { reason: "partner_disconnected", endedByUserId: socket.userId });
-            }
         });
+
+        expireSession();
+        if (socket.connected) {
+            socket.join(`user:${socket.userId}`);
+            presenceRegistration = Promise.resolve(userConnected(socket.userId, socket.id))
+                .then((wasOffline) => {
+                    if (wasOffline && socket.connected) return broadcastPresenceUpdate(io, socket.userId, true);
+                })
+                .catch((err) => console.error("Error registering online presence:", err));
+        }
     });
 
     return io;
