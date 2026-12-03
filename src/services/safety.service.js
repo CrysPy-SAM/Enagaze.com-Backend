@@ -5,7 +5,7 @@ import { Match } from "../models/match.model.js";
 import { Conversation } from "../models/conversation.model.js";
 import { User } from "../models/user.model.js";
 import { endActiveCallBetweenUsers } from "../controllers/randomCallManager.js";
-import { getIO } from "../controllers/socketManager.js";
+import { getIO, terminateDirectCallBetweenUsers } from "../controllers/socketManager.js";
 
 /**
  * Check if two users have a bidirectional block relationship
@@ -64,6 +64,8 @@ export async function blockUser(blockerId, blockedId, reason = "") {
         },
         { upsert: true, new: true, setDefaultsOnInsert: true }
     );
+
+    terminateDirectCallBetweenUsers(blockerId, blockedId);
 
     // 2. Break any active mutual match between the two users
     const userPair = Match.getCanonicalPair(blockerId, blockedId);
@@ -256,8 +258,11 @@ export async function unmatch(actingUserId, matchId) {
         throw err;
     }
 
+    const partner = match.users.find((user) => user.toString() !== actingUserId.toString());
+
     // Idempotent: if already unmatched, return success
     if (match.status === "unmatched") {
+        terminateDirectCallBetweenUsers(actingUserId, partner);
         return {
             success: true,
             message: "Match is already unmatched",
@@ -270,6 +275,7 @@ export async function unmatch(actingUserId, matchId) {
     match.unmatchedBy = actingUserId;
     match.unmatchedAt = new Date();
     await match.save();
+    terminateDirectCallBetweenUsers(actingUserId, partner);
 
     // Notify other participant neutrally to update their matches list
     const io = getIO();
