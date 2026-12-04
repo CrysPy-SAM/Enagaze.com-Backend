@@ -246,7 +246,7 @@ export const clearSocketRateLimitsRedis = async (socketId) => {
 
     // Keys naturally expire within seconds via keyTtlSec.
     // If client supports scan/keys or specific known actions, delete them.
-    const knownActions = ["join-queue", "consent", "media-ready", "signal", "next", "chat:join", "chat:send", "chat:read", "chat:typing"];
+    const knownActions = ["join-queue", "consent", "media-ready", "signal", "next", "chat:join", "chat:send", "chat:read", "chat:typing", "call:signal"];
     const prefix = getRateLimitPrefix("socket");
     const keys = knownActions.map((act) => `${prefix}${socketId}:${act}`);
     const seqKeys = knownActions.map((act) => `${prefix}${socketId}:${act}:seq`);
