@@ -437,7 +437,7 @@ export class S3StorageAdapter {
      * @param {string} key
      * @returns {Promise<{ buffer: Buffer, mimeType: string, size: number }|null>}
      */
-    async getObject(key) {
+    async getObject(key, maxBytes = MAX_PHOTO_BYTES) {
         try {
             const signed = signS3Request({
                 config: this.config,
@@ -450,8 +450,31 @@ export class S3StorageAdapter {
             });
 
             if (res.status === 200) {
-                const arrayBuffer = await res.arrayBuffer();
-                const buffer = Buffer.from(arrayBuffer);
+                let buffer;
+                if (res.body?.getReader) {
+                    const reader = res.body.getReader();
+                    const chunks = [];
+                    let size = 0;
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            size += value.byteLength;
+                            if (size > maxBytes) {
+                                await reader.cancel().catch(() => {});
+                                const error = new Error("Uploaded photo exceeds the authorized size.");
+                                error.statusCode = 413;
+                                throw error;
+                            }
+                            chunks.push(Buffer.from(value));
+                        }
+                    } finally {
+                        reader.releaseLock();
+                    }
+                    buffer = Buffer.concat(chunks, size);
+                } else {
+                    buffer = Buffer.from(await res.arrayBuffer());
+                }
                 const rawContentType = res.headers?.get
                     ? res.headers.get("content-type")
                     : res.headers?.["content-type"];
@@ -466,7 +489,8 @@ export class S3StorageAdapter {
             }
             return null;
         } catch (err) {
-            console.warn("Storage getObject error:", err?.message);
+            if (err.statusCode === 413) throw err;
+            console.warn("Storage object read failed.");
             return null;
         }
     }
@@ -729,38 +753,39 @@ export async function confirmPhotoUpload(userId, payload) {
         }
     }
 
-    // 3. Server-side binary byte inspection & EXIF metadata stripping
-    if (typeof adapter.getObject === "function") {
-        try {
-            const storedObj = await adapter.getObject(key);
-            if (storedObj && storedObj.buffer && storedObj.buffer.length > 0) {
-                const validation = validateImageBuffer(storedObj.buffer, {
-                    maxSizeBytes: tokenClaims.maxSizeBytes || MAX_PHOTO_BYTES,
-                    expectedMime: tokenClaims.expectedMime,
-                });
+    // HEAD is metadata only. Publish the photo only after verifying its bytes.
+    const maxSizeBytes = Math.min(tokenClaims.maxSizeBytes || MAX_PHOTO_BYTES, MAX_PHOTO_BYTES);
+    let storedObj;
+    try {
+        storedObj = await adapter.getObject(key, maxSizeBytes);
+    } catch (err) {
+        if (err.statusCode === 413) {
+            await scheduleRejectedUpload(key, userId);
+            throw err;
+        }
+    }
+    if (!Buffer.isBuffer(storedObj?.buffer) || storedObj.buffer.length === 0) {
+        const error = new Error("Uploaded photo could not be verified. Please retry confirmation.");
+        error.statusCode = 503;
+        throw error;
+    }
 
-                if (!validation.valid) {
-                    await scheduleRejectedUpload(key, userId);
-                    const error = new Error(`Uploaded file is not a valid image: ${validation.error}`);
-                    error.statusCode = 400;
-                    throw error;
-                }
+    const validation = validateImageBuffer(storedObj.buffer, { maxSizeBytes, expectedMime: tokenClaims.expectedMime });
+    if (!validation.valid) {
+        await scheduleRejectedUpload(key, userId);
+        const error = new Error("Uploaded file is not a valid image: " + validation.error);
+        error.statusCode = 400;
+        throw error;
+    }
 
-                // Strip EXIF / GPS metadata from buffer
-                const sanitizedBuffer = stripMetadata(storedObj.buffer, validation.mimeType);
-                if (sanitizedBuffer && !sanitizedBuffer.equals(storedObj.buffer) && typeof adapter.putObject === "function") {
-                    const putOk = await adapter.putObject(key, sanitizedBuffer, validation.mimeType);
-                    if (!putOk) {
-                        await scheduleRejectedUpload(key, userId);
-                        const error = new Error("Failed to sanitize and store profile image.");
-                        error.statusCode = 500;
-                        throw error;
-                    }
-                }
-            }
-        } catch (objErr) {
-            if (objErr.statusCode) throw objErr;
-            console.warn("Non-fatal warning during object byte inspection:", objErr?.message);
+    const sanitizedBuffer = stripMetadata(storedObj.buffer, validation.mimeType);
+    if (sanitizedBuffer && !sanitizedBuffer.equals(storedObj.buffer)) {
+        const putOk = await adapter.putObject(key, sanitizedBuffer, validation.mimeType);
+        if (!putOk) {
+            await scheduleRejectedUpload(key, userId);
+            const error = new Error("Failed to sanitize and store profile image.");
+            error.statusCode = 500;
+            throw error;
         }
     }
 
