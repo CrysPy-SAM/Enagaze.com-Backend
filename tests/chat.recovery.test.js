@@ -762,6 +762,27 @@ describe("Prompt 9: Reliable Chat Reconnect, Acknowledgement Retry & Message Rec
     // 3. Acknowledgement Timeout & Bounded Retry
     // =========================================================================
     describe("3. Acknowledgement Timeout & Bounded Retry", () => {
+        it("does not persist a send after socket expiry during a relationship check", async (t) => {
+            const { client, error } = await connectClient(port, { auth: { token: tokenA } });
+            t.after(() => client.disconnect());
+            assert.ifError(error);
+            let started;
+            let release;
+            const entered = new Promise(resolve => { started = resolve; });
+            t.mock.method(Block, "isBlockedBidirectional", async () => {
+                started();
+                return new Promise(resolve => { release = resolve; });
+            });
+            const pending = client.timeout(3000).emitWithAck("chat:send", {
+                conversationId: String(testConversationId), content: "Fixture message", clientTempId: "expiry-guard",
+            });
+            await entered;
+            ioServer.sockets.sockets.get(client.id).data.authExpiresAt = Date.now() - 1;
+            release(false);
+            assert.equal((await pending).code, "SESSION_ENDED");
+            assert.equal(inMemoryMessages.length, 0);
+        });
+
         it("Requirement 1 & 2: Retry after acknowledgement timeout produces strictly one persisted message", async () => {
             const clientTempId = "temp-ack-timeout-retry-01";
 
