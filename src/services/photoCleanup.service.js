@@ -4,6 +4,10 @@ export const PHOTO_UPLOAD_TTL_SECONDS = 300;
 const CLEANUP_RETRY_MS = 60_000;
 const KEY_PATTERN = /^profile-photos\/([\da-f]{24})\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/;
 
+export function isManagedPhotoKey(key) {
+    return typeof key === "string" && KEY_PATTERN.test(key);
+}
+
 export function ownsPhotoKey(key, userId) {
     return typeof key === "string" && KEY_PATTERN.exec(key)?.[1] === String(userId);
 }
@@ -17,13 +21,13 @@ export function extractPhotoKey(value) {
         // The legacy private media route decodes its already decoded route parameter.
         if (path.includes("/api/v1/users/profile/photo/media/")) path = decodeURIComponent(path);
         const key = path.match(/\/(profile-photos\/[^/]+\/[^/]+)$/)?.[1];
-        return key && KEY_PATTERN.test(key) ? key : null;
+        return isManagedPhotoKey(key) ? key : null;
     } catch {
         return null;
     }
 }
 
-export function preparePhotoMutation(user, photos, { key, expiresAt } = {}) {
+export function preparePhotoMutation(user, photos, { key, expiresAt, stagingKey } = {}) {
     const previous = [...(user.photos || [])];
     const retained = new Set(photos.map(extractPhotoKey));
     const removed = [...new Set(previous.map(extractPhotoKey))].filter(
@@ -34,11 +38,12 @@ export function preparePhotoMutation(user, photos, { key, expiresAt } = {}) {
     };
     user.$where = {
         ...initialPhotos,
-        ...(key ? { "photoCleanup.key": { $ne: key }, $expr: { $lt: ["$$NOW", new Date(expiresAt)] } } : {}),
+        ...(key ? { "photoCleanup.key": stagingKey ? { $nin: [key, stagingKey] } : { $ne: key }, $expr: { $lt: ["$$NOW", new Date(expiresAt)] } } : {}),
     };
+    if (stagingKey && ownsPhotoKey(stagingKey, user._id)) removed.push(stagingKey);
     if (removed.length) {
         if (!user.photoCleanup) user.photoCleanup = [];
-        const dueAt = new Date(Date.now() + PHOTO_UPLOAD_TTL_SECONDS * 1000);
+        const dueAt = new Date(Math.max(Date.now() + PHOTO_UPLOAD_TTL_SECONDS * 1000, stagingKey ? expiresAt : 0));
         user.photoCleanup.push(...removed.map((oldKey) => ({ key: oldKey, dueAt })));
     }
     user.photos = photos;
