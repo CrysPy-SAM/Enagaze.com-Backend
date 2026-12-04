@@ -15,13 +15,13 @@ Engaze.com employs a secure, direct-to-bucket upload architecture:
    ▼
 [Engaze Backend] ──(Generates AWS SigV4 Presigned PUT URL + HMAC Upload Token)
    │
-   │ 2. PUT (Binary Image Payload + Content-Type)
+   │ 2. PUT to the staging key (Binary Image Payload + Content-Type)
    ▼
 [Object Storage: AWS S3 / Cloudflare R2]
    │
-   │ 3. POST /api/v1/users/profile/photo/confirm (Object Existence & Size Verification)
+   │ 3. POST /api/v1/users/profile/photo/confirm (Bounded byte validation)
    ▼
-[Engaze Backend] ──(HEAD Object Verification ──> Saves CDN URL to MongoDB)
+[Engaze Backend] ──(Conditional finalized PUT ──> Saves delivery URL and cleanup intent to MongoDB)
    │
    │ 4. Read Profile Photo via CDN
    ▼
@@ -31,8 +31,9 @@ Engaze.com employs a secure, direct-to-bucket upload architecture:
 ### Security Invariants
 - **No Direct Secret Sharing**: S3/R2 access keys and secret keys **never** reach the frontend or client.
 - **Fail-Closed by Design**: If cloud storage credentials are not configured, the backend returns `HTTP 503 Service Unavailable` with `STORAGE_UNAVAILABLE`. It never falls back to mock storage in production, and never writes invalid URLs to MongoDB.
-- **Strict User & Key Binding**: Upload tokens are cryptographically signed with HMAC-SHA256 (`JWT_SECRET`). Users can only confirm uploads to their own server-generated key (`profile-photos/${userId}/${uuid}.${ext}`).
-- **Authoritative Size & MIME Validation**: Upload confirmation performs an authenticated `HEAD` request to S3 to verify the actual byte size ($\le 5\text{MB}$) and MIME type before linking the photo to the profile. Oversized or spoofed objects are deleted immediately.
+- **User and key binding.** An HMAC upload token binds the staging key, owner, expiration, size and MIME. Newly issued cloud PUTs target an `upload-` basename under the owner's managed prefix.
+- **Validation and publication.** The API checks metadata, reads a bounded buffer, validates the source image and strips supported metadata. It writes the resulting bytes at a separate `final-` key with `If-None-Match: *`. A failed or ambiguous final write requires a byte match before profile publication. Verify this conditional operation against the exact provider during release qualification.
+- **Delivery and cleanup.** The API media route only signs managed, nonstaging keys. Configure the bucket and CDN to reject anonymous staging reads. Confirmation, replacement and deletion save relevant cleanup intent with the profile update. Guarded cleanup waits for expiry and verifies the key against current references. Abandoned uploads and unreferenced finalizations without intent require a separately approved inventory or retention procedure. [Deployment gate](../RENDER_DEPLOYMENT_RUNBOOK.md#photo-storage-release-gate)
 
 ---
 
