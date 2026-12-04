@@ -848,6 +848,33 @@ describe("Prompt 14: Safe Profile Image Upload Pipeline Suite", () => {
                 .get("/api/v1/users/profile/photo/media/any-key");
             assert.equal(resMedia.status, 404);
         });
+
+        it("signs only managed, nonstaging keys through the cloud media route", async () => {
+            const previousAdapter = getStorageAdapter();
+            const storageReads = [];
+            setStorageAdapter({
+                name: "s3",
+                async objectExists(key) {
+                    storageReads.push(key);
+                    return true;
+                },
+                getPresignedDownloadUrl: () => "https://photo-fixture.invalid/signed",
+            });
+            try {
+                const mediaUrl = key => "/api/v1/users/profile/photo/media/" + encodeURIComponent(key);
+                for (const key of ["fixture/unrelated.jpg", `profile-photos/${userAliceId}/upload-staging.jpg`]) {
+                    const response = await request(app).get(mediaUrl(key));
+                    assert.equal(response.status, 404);
+                }
+                const legacyKey = `profile-photos/${userAliceId}/legacy.jpg`;
+                const response = await request(app).get(mediaUrl(legacyKey));
+                assert.equal(response.status, 307);
+                assert.equal(response.headers.location, "https://photo-fixture.invalid/signed");
+                assert.deepEqual(storageReads, [legacyKey]);
+            } finally {
+                setStorageAdapter(previousAdapter);
+            }
+        });
     });
 
     // -------------------------------------------------------------
