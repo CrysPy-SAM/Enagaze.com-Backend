@@ -412,6 +412,11 @@ describe("Phase 3D: Distributed Rate Limiting with Redis/Valkey Suite", () => {
             const socketId = "sock_disconnect_1";
             await checkSocketRateLimit(`${socketId}:chat:send`, 5, 2000);
             await checkSocketRateLimit(`${socketId}:chat:typing`, 5, 2000);
+            await checkSocketRateLimitRedis(socketId + ":call:signal", 200, 10000);
+            const directKey = "engaze:ratelimit:socket:" + socketId + ":call:signal";
+            assert.equal(mockRedis._getZSets().has(directKey), true);
+            await clearSocketRateLimitsRedis(socketId);
+            assert.equal(mockRedis._getZSets().has(directKey), false);
 
             clearSocketRateLimits(socketId);
 
