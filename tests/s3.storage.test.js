@@ -28,6 +28,9 @@ import {
     sha256Hex,
 } from "../src/services/s3Signer.service.js";
 
+const publishedKeyFor = (key) => key.slice(0, key.lastIndexOf("/") + 1) +
+    "final-" + sha256Hex(key) + /\.(jpe?g|png|webp)$/i.exec(key)[0];
+
 describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Suite", () => {
     const userAliceId = new mongoose.Types.ObjectId("65cb11111111111111111111");
     const userBobId = new mongoose.Types.ObjectId("65cb22222222222222222222");
@@ -458,6 +461,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             // Mock S3 REST HEAD returning 200 with 150KB image/jpeg
             const mockFetch = async (url, options) => {
+                if (options.method === "PUT") return { status: 200 };
                 if (options.method === "GET") {
                     return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
                 }
@@ -479,8 +483,65 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const result = await confirmPhotoUpload(userAliceId, { key, uploadToken });
             assert.equal(result.success, true);
-            assert.equal(result.publicUrl, `https://photos.engaze.com/${key}`);
-            assert.ok(result.photos.includes(`https://photos.engaze.com/${key}`));
+            assert.equal(result.publicUrl, `https://photos.engaze.com/${publishedKeyFor(key)}`);
+            assert.ok(result.photos.includes(`https://photos.engaze.com/${publishedKeyFor(key)}`));
+        });
+
+        it("keeps the published object unchanged after the upload key is overwritten", async () => {
+            const objects = new Map();
+            let failFirstAcknowledgement = true;
+            const adapter = new S3StorageAdapter(validateStorageConfig(validAwsEnv).config, {
+                fetchFn: async (url, options) => {
+                    const key = decodeURIComponent(new URL(url).pathname.slice(1));
+                    if (options.method === "PUT") {
+                        assert.equal(options.headers["if-none-match"], "*");
+                        if (objects.has(key)) return { status: 412 };
+                        objects.set(key, Buffer.from(options.body));
+                        if (failFirstAcknowledgement) { failFirstAcknowledgement = false; throw new Error("Lost response"); }
+                        return { status: 200 };
+                    }
+                    const buffer = objects.get(key);
+                    if (!buffer) return { status: 404 };
+                    return {
+                        status: 200,
+                        headers: new Map([["content-length", String(buffer.length)], ["content-type", "image/jpeg"]]),
+                        arrayBuffer: async () => buffer,
+                    };
+                },
+            });
+            setStorageAdapter(adapter);
+            const auth = await requestPhotoUploadAuthorization(mockAlice, { contentType: "image/jpeg", fileSize: 128 });
+            const uploadKey = decodeURIComponent(new URL(auth.uploadUrl).pathname.slice(1));
+            assert.equal(uploadKey, auth.key);
+            const finalized = publishedKeyFor(uploadKey);
+            assert.notEqual(uploadKey, finalized);
+            const fixture = createMockJpegWithExif();
+            objects.set(uploadKey, fixture);
+            const input = { key: uploadKey, uploadToken: auth.uploadToken };
+            const first = await confirmPhotoUpload(userAliceId, input);
+            assert.equal(first.publicUrl, auth.publicUrl);
+            assert.deepEqual(objects.get(finalized), stripMetadata(fixture, "image/jpeg"));
+            assert.ok(mockAlice.photoCleanup.some(intent => intent.key === uploadKey));
+
+            // Model another valid write to the upload capability's original key.
+            objects.set(uploadKey, Buffer.from("replacement fixture"));
+            const retry = await confirmPhotoUpload(userAliceId, input);
+            assert.deepEqual(retry.photos, first.photos);
+            assert.deepEqual(objects.get(finalized), stripMetadata(fixture, "image/jpeg"));
+
+            // Simulate the snapshot of another confirmation already winning the final PUT.
+            const competing = await requestPhotoUploadAuthorization(mockAlice, { contentType: "image/jpeg", fileSize: 128 });
+            const winningKey = publishedKeyFor(competing.key);
+            const winningBytes = Buffer.from(stripMetadata(fixture, "image/jpeg"));
+            winningBytes[winningBytes.length - 3] = 1;
+            objects.set(competing.key, fixture);
+            objects.set(winningKey, winningBytes);
+            await assert.rejects(
+                confirmPhotoUpload(userAliceId, { key: competing.key, uploadToken: competing.uploadToken }),
+                { statusCode: 503 },
+            );
+            assert.deepEqual(objects.get(winningKey), winningBytes);
+            assert.deepEqual(mockAlice.photos, first.photos);
         });
 
         it("does not publish an object when metadata exists but GET cannot verify its bytes", async () => {
@@ -756,6 +817,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             let deletedKey = null;
 
             const mockFetch = async (url, options) => {
+                if (options.method === "PUT") return { status: 200 };
                 if (options.method === "GET") {
                     return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
                 }
@@ -780,7 +842,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const result = await confirmPhotoUpload(userAliceId, { key: newKey, uploadToken, targetIndex: 0 });
             assert.equal(result.success, true);
-            assert.equal(mockAlice.photos[0], `https://photos.engaze.com/${newKey}`);
+            assert.equal(mockAlice.photos[0], `https://photos.engaze.com/${publishedKeyFor(newKey)}`);
 
             await runDueCleanup(`profile-photos/${userAliceId}/oldPhoto.jpg`);
             // Old photo was deleted from S3
@@ -806,6 +868,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             let deletedKey = null;
 
             const mockFetch = async (url, options) => {
+                if (options.method === "PUT") return { status: 200 };
                 if (options.method === "GET") {
                     return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
                 }
@@ -981,6 +1044,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             headersMap.set("content-length", "2048");
 
             const mockFetch = async (url, opts) => {
+                if (opts.method === "PUT") return { status: 200 };
                 if (opts.method === "GET") {
                     return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
                 }
@@ -1001,7 +1065,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const result = await confirmPhotoUpload(userAliceId, { key, uploadToken });
             assert.equal(result.success, true);
-            const expectedUrl = `/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`;
+            const expectedUrl = `/api/v1/users/profile/photo/media/${encodeURIComponent(publishedKeyFor(key))}`;
             assert.equal(result.publicUrl, expectedUrl);
             assert.ok(mockAlice.photos.includes(expectedUrl));
         });
@@ -1020,6 +1084,7 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const deletedKeys = [];
             const mockFetch = async (url, opts) => {
+                if (opts.method === "PUT") return { status: 200 };
                 if (opts.method === "GET") {
                     return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
                 }
