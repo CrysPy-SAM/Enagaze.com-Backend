@@ -9,7 +9,7 @@
 
 ---
 
-## 1. Current Deployment Topology & Verified Facts
+## 1. Target deployment topology
 
 ```
                       +-----------------------------------+
@@ -36,7 +36,9 @@
                       +----------------+   +---------------+
 ```
 
-### Verified Live Probes (Executed October 26, 2026):
+### Historical live probes from October 26, 2026
+
+These observations predate the final audit. Verify current settings and probes in an isolated deployment before approving a release.
 1. **Frontend Root & Custom Domain**:
    - `https://engaze.date` returns `308 Permanent Redirect` to `https://www.engaze.date/` via Vercel edge router (`Server: Vercel`).
    - `https://www.engaze.date/` returns `200 OK` (`Permissions-Policy: camera=(self), microphone=(self)`).
@@ -144,6 +146,22 @@ The worker checks the persisted intent and live photo references before any S3 d
 The API also retries due intents when BullMQ is disabled or unavailable. Stop older
 cleanup workers before enabling this implementation, since older processors bypass
 the live reference check. Existing jobs without a durable intent are skipped.
+
+### Photo storage release gate
+
+In an isolated bucket, verify that signed staging PUTs cannot write finalized
+keys, that the provider atomically enforces `If-None-Match: *` on the server's
+finalized PUT, and that a conditional conflict leaves the first committed bytes
+intact. The API requires staging reads and finalized conditional writes and
+reads. The cleanup identity also needs delete permissions in the managed scope.
+
+Verify that the delivery edge cannot read staging keys, including when the
+application uses a public CDN or direct bucket delivery. Pending qualification,
+keep upload and delivery rollout gated. If using private delivery, verify the
+bucket disallows anonymous reads and the API rejects staging media requests.
+Qualify a narrow retention or reconciliation procedure for abandoned uploads and
+unreferenced finalizations before enabling broad uploads. Do not expire the
+whole `profile-photos/` prefix. It contains published and legacy assets.
 
 ## 4. Architectural Evaluation: Do We Need a Worker & Redis Right Now?
 
@@ -279,8 +297,8 @@ it reports `unknown`. Keep the worker probe out of API readiness.
 
 ## 7. Rollback Procedures
 
-### 7.1 Instant Rollback via Environment Variables (Zero-Downtime)
-If any Redis or BullMQ issue occurs, revert immediately without redeploying code:
+### 7.1 Rollback of optional Redis features
+If Redis-dependent features can be disabled for the deployment, change the configuration with a planned API restart:
 1. In Render Dashboard $\rightarrow$ Web Service $\rightarrow$ **Environment**:
    - Set `BULLMQ_ENABLED=false`
    - Set `REDIS_ENABLED=false`
@@ -291,6 +309,14 @@ If any Redis or BullMQ issue occurs, revert immediately without redeploying code
 1. In Render Dashboard $\rightarrow$ Web Service $\rightarrow$ **Events**.
 2. Locate the previous successful deploy.
 3. Click **Rollback to this deploy**.
+
+If rolling back from staged photo uploads, first stop issuance and confirmation
+at the ingress and drain outstanding upload capabilities for their full
+configured lifetime. Keep the guarded cleanup path and existing finalized URLs
+working. Prevent previously issued staging authorizations from reaching an older
+confirmation implementation. Prefer a forward patch if the rollback cannot
+preserve these guarantees. Never roll back by deleting stored objects or
+restoring MongoDB over current user writes.
 
 ---
 
