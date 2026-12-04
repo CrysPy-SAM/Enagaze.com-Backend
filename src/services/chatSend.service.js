@@ -51,7 +51,7 @@ async function advanceConversation(conversationId, message) {
     return result.modifiedCount > 0;
 }
 
-export async function sendChatMessage({ conversationId, sender, content, clientTempId }) {
+export async function sendChatMessage({ conversationId, sender, content, clientTempId, mayWrite = () => true }) {
     const conversation = await Conversation.findById(conversationId);
     if (!conversation) return { error: "NOT_FOUND" };
 
@@ -76,6 +76,7 @@ export async function sendChatMessage({ conversationId, sender, content, clientT
     const key = { conversation: conversationId, sender: senderId, clientTempId };
     const findExisting = () => Message.findOne(key).populate({ path: "sender", select: "name photos" });
     let message = clientTempId ? await findExisting() : null;
+    if (!mayWrite()) return { error: "SESSION_ENDED" };
     let duplicate = Boolean(message);
     if (!message) {
         message = new Message({ ...key, content, readBy: [senderId], sendPending: true });
