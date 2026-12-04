@@ -1,4 +1,5 @@
 import httpStatus from "http-status";
+import { isManagedPhotoKey } from "../services/photoCleanup.service.js";
 import {
     requestPhotoUploadAuthorization,
     confirmPhotoUpload,
@@ -199,6 +200,9 @@ export const serveMedia = async (req, res) => {
             });
         }
         const key = decodeURIComponent(rawKey);
+        if (!isManagedPhotoKey(key) || key.split("/").at(-1).startsWith("upload-")) {
+            return res.status(httpStatus.NOT_FOUND).json({ success: false, message: "Image not found in storage" });
+        }
 
         const adapter = getStorageAdapter();
         if (adapter.name === "mock") {
