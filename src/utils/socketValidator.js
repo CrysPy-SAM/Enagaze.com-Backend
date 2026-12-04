@@ -46,12 +46,29 @@ export function isValidSignalPayload(signalData, maxBytes = 65536) {
 
     try {
         const serialized = typeof signalData === "string" ? signalData : JSON.stringify(signalData);
-        if (serialized.length > maxBytes) {
+        if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
             return false;
         }
         return true;
     } catch {
         return false;
+    }
+}
+
+// Validate the direct-call envelope without parsing browser-generated SDP.
+export function isValidDirectCallSignal(signal) {
+    if (!isPlainObject(signal) || !isValidSignalPayload(signal)) return false;
+    if (signal.round !== undefined && (!Number.isSafeInteger(signal.round) || signal.round < 1)) return false;
+    switch (signal.type) {
+        case "offer":
+        case "answer":
+            return typeof signal.sdp === "string" && signal.sdp.length > 0;
+        case "candidate":
+            return isPlainObject(signal.candidate) && typeof signal.candidate.candidate === "string";
+        case "restart-request":
+            return Number.isSafeInteger(signal.round);
+        default:
+            return false;
     }
 }
 
