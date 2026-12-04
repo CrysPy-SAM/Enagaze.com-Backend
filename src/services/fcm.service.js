@@ -65,7 +65,7 @@ export const initFirebaseAdmin = () => {
                 const serviceAccount = prepareServiceAccount(JSON.parse(keyStr));
                 credential = cert(serviceAccount);
             } catch (parseErr) {
-                console.error("[FCM] Failed to parse FIREBASE_SERVICE_ACCOUNT_KEY JSON:", parseErr.message);
+                console.error("[FCM] Failed to parse configured service account JSON.");
             }
         }
 
@@ -84,10 +84,10 @@ export const initFirebaseAdmin = () => {
                         const fileContent = fs.readFileSync(p, "utf-8");
                         const serviceAccount = prepareServiceAccount(JSON.parse(fileContent));
                         credential = cert(serviceAccount);
-                        console.log(`[FCM] Loaded credentials from file: ${p}`);
+                        console.log("[FCM] Loaded credentials from a configured file.");
                         break;
                     } catch (fileErr) {
-                        console.error(`[FCM] Error reading credential file ${p}:`, fileErr.message);
+                        console.error("[FCM] Failed to read the configured credential file.");
                     }
                 }
             }
@@ -101,7 +101,7 @@ export const initFirebaseAdmin = () => {
             console.warn("[FCM] Firebase Admin credentials not found. Push notifications will be simulated.");
         }
     } catch (err) {
-        console.error("[FCM] Initialization error:", err.message);
+        console.error("[FCM] Initialization failed.");
     }
 
     return fcmApp;
@@ -204,7 +204,7 @@ export const sendIncomingCallPush = async ({
             failureCount: response.failureCount,
         };
     } catch (err) {
-        console.error("[FCM] Error sending incoming call push:", err);
+        console.error("[FCM] Error sending incoming call push:");
         return { sentCount: 0, error: err.message };
     }
 };
@@ -247,7 +247,7 @@ export const sendCallCancelledPush = async ({ calleeId, callId, reason = "cancel
 
         return { sentCount: response.successCount };
     } catch (err) {
-        console.error("[FCM] Error sending call cancelled push:", err);
+        console.error("[FCM] Error sending call cancelled push:");
         return { sentCount: 0, error: err.message };
     }
 };
@@ -299,7 +299,7 @@ export const sendChatMessagePush = async ({
 
         return { sentCount: response.successCount };
     } catch (err) {
-        console.error("[FCM] Error sending chat message push:", err);
+        console.error("[FCM] Error sending chat message push:");
         return { sentCount: 0, error: err.message };
     }
 };
