@@ -1,3 +1,5 @@
+import { createMockJpegWithExif } from "./helpers/mockImages.js";
+import { stripMetadata } from "../src/services/imageValidation.service.js";
 import { deleteRetiredPhoto, extractPhotoKey, preparePhotoMutation, savePhotoMutation, sweepPhotoCleanup } from "../src/services/photoCleanup.service.js";
 import { describe, it, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -456,6 +458,9 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             // Mock S3 REST HEAD returning 200 with 150KB image/jpeg
             const mockFetch = async (url, options) => {
+                if (options.method === "GET") {
+                    return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
+                }
                 if (options.method === "HEAD") {
                     return {
                         status: 200,
@@ -476,6 +481,40 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             assert.equal(result.success, true);
             assert.equal(result.publicUrl, `https://photos.engaze.com/${key}`);
             assert.ok(result.photos.includes(`https://photos.engaze.com/${key}`));
+        });
+
+        it("does not publish an object when metadata exists but GET cannot verify its bytes", async () => {
+            const key = "profile-photos/" + userAliceId + "/transient-read.jpg";
+            const uploadToken = createUploadToken({ userId: userAliceId, key, expectedMime: "image/jpeg", maxSizeBytes: 1024 });
+            const previous = [...mockAlice.photos];
+            let available = false;
+            const adapter = new S3StorageAdapter(validateStorageConfig(validAwsEnv).config, {
+                fetchFn: async (_url, { method }) => method === "HEAD"
+                    ? { status: 200, headers: new Map([["content-length", "128"], ["content-type", "image/jpeg"]]) }
+                    : available
+                        ? { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") }
+                        : { status: 503 },
+            });
+            setStorageAdapter(adapter);
+            await assert.rejects(confirmPhotoUpload(userAliceId, { key, uploadToken }), { statusCode: 503 });
+            assert.deepEqual(mockAlice.photos, previous);
+            available = true;
+            assert.equal((await confirmPhotoUpload(userAliceId, { key, uploadToken })).success, true);
+        });
+
+        it("cancels an S3 read that exceeds its byte budget", async () => {
+            let cancelled = false;
+            const adapter = new S3StorageAdapter(validateStorageConfig(validAwsEnv).config, {
+                fetchFn: async () => ({
+                    status: 200,
+                    body: new ReadableStream({
+                        pull(controller) { controller.enqueue(new Uint8Array(9)); },
+                        cancel() { cancelled = true; },
+                    }),
+                }),
+            });
+            await assert.rejects(adapter.getObject("profile-photos/fixture/photo.jpg", 8), { statusCode: 413 });
+            assert.equal(cancelled, true);
         });
 
         it("rejects confirmation with 400 when object does not exist in storage", async () => {
@@ -717,6 +756,9 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             let deletedKey = null;
 
             const mockFetch = async (url, options) => {
+                if (options.method === "GET") {
+                    return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
+                }
                 if (options.method === "HEAD") {
                     return {
                         status: 200,
@@ -764,6 +806,9 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             let deletedKey = null;
 
             const mockFetch = async (url, options) => {
+                if (options.method === "GET") {
+                    return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
+                }
                 if (options.method === "HEAD") {
                     return {
                         status: 200,
@@ -936,6 +981,9 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             headersMap.set("content-length", "2048");
 
             const mockFetch = async (url, opts) => {
+                if (opts.method === "GET") {
+                    return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
+                }
                 if (opts?.method === "HEAD") {
                     return {
                         status: 200,
@@ -972,6 +1020,9 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
 
             const deletedKeys = [];
             const mockFetch = async (url, opts) => {
+                if (opts.method === "GET") {
+                    return { status: 200, arrayBuffer: async () => stripMetadata(createMockJpegWithExif(), "image/jpeg") };
+                }
                 if (opts?.method === "HEAD") {
                     return {
                         status: 200,
