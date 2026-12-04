@@ -34,6 +34,7 @@ import {
     isValidObjectId,
     sanitizeString,
     checkSocketRateLimit,
+    isValidDirectCallSignal,
     clearSocketRateLimits,
 } from "../utils/socketValidator.js";
 import {
@@ -299,6 +300,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
     ioInstance = io;
 
     io.on("connection", (socket) => {
+        const socketSessionIsCurrent = () => socket.connected && Date.now() < socket.data.authExpiresAt;
         let presenceRegistration;
         let expiryTimer;
         const expireSession = () => {
@@ -536,12 +538,13 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
             try {
                 const sendStart = Date.now();
-                const callerUser = await safeLean(User.findById(socket.userId).select("name dob gender bio photos interests isProfileComplete"));
-                if (!callerUser) return fail({ message: "Authenticated user record not found" });
+                const callerUser = await safeLean(User.findById(socket.userId).select("name dob gender bio photos interests isProfileComplete status suspensionExpiresAt"));
+                if (!evaluateAccountStatus(callerUser).allowed) return fail({ message: "Authenticated user record not found" });
 
                 const persistStart = Date.now();
                 const result = await sendChatMessage({
                     conversationId, sender: callerUser, content: trimmedContent, clientTempId: sanitizedTempId,
+                    mayWrite: socketSessionIsCurrent,
                 });
                 if (result.error) {
                     const { error, eligibility } = result;
@@ -553,6 +556,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                         });
                     }
                     const messages = {
+                        SESSION_ENDED: "Socket session is no longer authorized",
                         NOT_FOUND: "Conversation not found",
                         NOT_PARTICIPANT: "You are not authorized to send messages in this conversation",
                         BLOCKED_USER: "You cannot message this user",
@@ -1391,11 +1395,21 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 return rejectCall(ack, "CALL_NOT_CONNECTED", "Call has not been accepted", true, callId);
             }
 
+            if (!isValidDirectCallSignal(signal)) {
+                return rejectCall(ack, "INVALID_SIGNAL", "Invalid direct call signal", true, callId);
+            }
+
             try {
+                if (!(await checkSocketRateLimit(socket.id + ":call:signal", 200, 10000))) {
+                    return rejectCall(ack, "RATE_LIMITED", "Direct call signaling rate exceeded", true, callId);
+                }
+                if (!socketSessionIsCurrent() || getLiveCall(callId) !== call) {
+                    return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", false, callId);
+                }
                 const userPair = Match.getCanonicalPair(call.callerId, call.calleeId);
                 const activeMatch = await Match.findOne({ userPair, status: "active" });
                 if (!activeMatch) return rejectCall(ack, "CALL_UNAUTHORIZED", "Signaling requires an active connection", true, callId);
-                if (getLiveCall(callId) !== call) {
+                if (!socketSessionIsCurrent() || getLiveCall(callId) !== call) {
                     return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", true, callId);
                 }
 
