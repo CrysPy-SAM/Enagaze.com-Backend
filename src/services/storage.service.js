@@ -329,6 +329,19 @@ export class StorageUnavailableAdapter {
  * Supports AWS S3 and S3-compatible object storage providers (Cloudflare R2, MinIO, Wasabi).
  * Generates AWS SigV4 presigned upload PUT URLs and executes server-to-S3 HEAD/DELETE operations.
  */
+// The client signs only the upload key. Published keys are never PUT capabilities.
+function finalizedPhotoKey(uploadKey) {
+    const slash = uploadKey.lastIndexOf("/");
+    const extension = /\.(jpe?g|png|webp)$/i.exec(uploadKey)?.[0] || "";
+    return uploadKey.slice(0, slash + 1) + "final-" + sha256Hex(uploadKey) + extension;
+}
+
+function cloudPhotoUrl(adapter, key) {
+    if (adapter.publicBaseUrl && !adapter.config?.isPrivate) return adapter.publicBaseUrl + "/" + key;
+    const base = (process.env.APP_BASE_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+    return base + "/api/v1/users/profile/photo/media/" + encodeURIComponent(key);
+}
+
 export class S3StorageAdapter {
     constructor(config = null, options = {}) {
         this.config = config || validateStorageConfig().config;
@@ -363,16 +376,7 @@ export class S3StorageAdapter {
             expiresInSeconds: UPLOAD_TOKEN_TTL_SECONDS,
         });
 
-        // Resulting public URL uses configured CDN, or private backend media delivery URL
-        let publicUrl;
-        if (this.publicBaseUrl && !this.config.isPrivate) {
-            publicUrl = `${this.publicBaseUrl}/${key}`;
-        } else {
-            const apiBase = process.env.APP_BASE_URL || process.env.RENDER_EXTERNAL_URL;
-            publicUrl = apiBase
-                ? `${apiBase.replace(/\/+$/, "")}/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`
-                : `/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`;
-        }
+        const publicUrl = cloudPhotoUrl(this, finalizedPhotoKey(key));
 
         return {
             provider: this.name,
@@ -409,14 +413,14 @@ export class S3StorageAdapter {
      * @param {string} [mimeType="image/jpeg"]
      * @returns {Promise<boolean>}
      */
-    async putObject(key, buffer, mimeType = "image/jpeg") {
+    async putObject(key, buffer, mimeType = "image/jpeg", { createOnly = false } = {}) {
         try {
             const payloadHash = sha256Hex(buffer);
             const signed = signS3Request({
                 config: this.config,
                 method: "PUT",
                 key,
-                headers: { "content-type": mimeType },
+                headers: { "content-type": mimeType, ...(createOnly ? { "if-none-match": "*" } : {}) },
                 payloadHash,
             });
             const res = await this.fetchFn(signed.url, {
@@ -665,7 +669,8 @@ export async function requestPhotoUploadAuthorization(user, payload) {
         throw new Error("Profile photo limit reached (maximum 6 photos). Replace an existing photo or delete one first");
     }
 
-    const key = generatePhotoKey(user._id, contentType);
+    const generatedKey = generatePhotoKey(user._id, contentType);
+    const key = adapter.name === "mock" ? generatedKey : generatedKey.replace(/([^/]+)$/, "upload-$1");
     return adapter.createPresignedUpload(user, key, contentType, MAX_PHOTO_BYTES, targetIndex);
 }
 
@@ -724,6 +729,19 @@ export async function confirmPhotoUpload(userId, payload) {
         throw error;
     }
 
+    const cloud = adapter.name === "s3" || adapter.name === "r2";
+    const publishedKey = cloud ? finalizedPhotoKey(key) : key;
+    if (cloud && key.split("/").at(-1).startsWith("final-")) {
+        const error = new Error("Finalized photos cannot be confirmed as uploads.");
+        error.statusCode = 400;
+        throw error;
+    }
+    if (cloud) {
+        const owner = await User.findById(userId);
+        const existing = owner?.photos?.find(photo => extractPhotoKey(photo) === publishedKey || extractPhotoKey(photo) === key);
+        if (existing) return { success: true, publicUrl: existing, photos: owner.photos };
+    }
+
     // Verify object actually exists in storage before updating user profile
     const exists = await adapter.objectExists(key);
     if (!exists) {
@@ -779,7 +797,19 @@ export async function confirmPhotoUpload(userId, payload) {
     }
 
     const sanitizedBuffer = stripMetadata(storedObj.buffer, validation.mimeType);
-    if (sanitizedBuffer && !sanitizedBuffer.equals(storedObj.buffer)) {
+    if (cloud) {
+        const bytes = sanitizedBuffer || storedObj.buffer;
+        const created = await adapter.putObject(publishedKey, bytes, validation.mimeType, { createOnly: true });
+        if (!created) {
+            // A retry may follow a successful PUT whose response was lost.
+            const existing = await adapter.getObject(publishedKey, maxSizeBytes);
+            if (!existing?.buffer?.equals(bytes)) {
+                const error = new Error("Photo publication could not be verified. Retry or request a new upload.");
+                error.statusCode = 503;
+                throw error;
+            }
+        }
+    } else if (sanitizedBuffer && !sanitizedBuffer.equals(storedObj.buffer)) {
         const putOk = await adapter.putObject(key, sanitizedBuffer, validation.mimeType);
         if (!putOk) {
             await scheduleRejectedUpload(key, userId);
@@ -799,13 +829,8 @@ export async function confirmPhotoUpload(userId, payload) {
     if (adapter.name === "mock") {
         const baseUrl = process.env.STORAGE_PUBLIC_BASE_URL || `http://localhost:${process.env.PORT || 8000}`;
         publicUrl = `${baseUrl}/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`;
-    } else if (adapter.publicBaseUrl && !adapter.config?.isPrivate) {
-        publicUrl = `${adapter.publicBaseUrl}/${key}`;
     } else {
-        const apiBase = process.env.APP_BASE_URL || process.env.RENDER_EXTERNAL_URL;
-        publicUrl = apiBase
-            ? `${apiBase.replace(/\/+$/, "")}/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`
-            : `/api/v1/users/profile/photo/media/${encodeURIComponent(key)}`;
+        publicUrl = cloudPhotoUrl(adapter, publishedKey);
     }
 
     // Validate the resulting URL through host allowlist and SSRF checks
@@ -825,7 +850,7 @@ export async function confirmPhotoUpload(userId, payload) {
     }
 
     const photos = [...(user.photos || [])];
-    if (photos.some((photo) => extractPhotoKey(photo) === key)) {
+    if (photos.some((photo) => extractPhotoKey(photo) === publishedKey)) {
         return { success: true, publicUrl, photos };
     }
     const index = targetIndex !== undefined ? Number(targetIndex) : tokenClaims.targetIndex;
@@ -838,7 +863,9 @@ export async function confirmPhotoUpload(userId, payload) {
 
     // The upload stays available to retry after a failed or ambiguous MongoDB write.
     // Deleting it here could remove a photo from a commit that succeeded server-side.
-    const removed = preparePhotoMutation(user, photos, { key, expiresAt: tokenClaims.expiresAt });
+    const removed = preparePhotoMutation(user, photos, {
+        key: publishedKey, expiresAt: tokenClaims.expiresAt, stagingKey: cloud ? key : undefined,
+    });
     await savePhotoMutation(user);
     for (const oldKey of removed) await dispatchMediaCleanup({ key: oldKey, userId });
 
