@@ -1,3 +1,4 @@
+import { checkSocketRateLimit } from "../src/utils/socketValidator.js";
 import Call from "../src/models/call.model.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
@@ -217,6 +218,58 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             assert.equal((await command(callee, "call:accept", data)).success, true);
             assert.equal((await command(callee, "call:join", data)).success, true);
             assert.ok(ioServer.sockets.sockets.get(callee.id).rooms.has("direct-call:" + data.callId));
+        });
+
+        it("bounds direct signals while supporting legacy SDP, candidates and ICE restart", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const data = await ring(caller);
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            const relay = (signal) => command(caller, "call:signal", { ...data, targetUserId: calleeId, signal });
+            for (const signal of [
+                { type: "offer", sdp: "v=0" },
+                { type: "candidate", candidate: { candidate: "candidate:fixture", sdpMLineIndex: 0 }, round: 2 },
+                { type: "restart-request", round: 2 },
+            ]) {
+                const received = eventOnce(callee, "call:signal");
+                assert.equal((await relay(signal)).success, true);
+                assert.deepEqual((await received).signal, signal);
+            }
+            for (const signal of [
+                { type: "answer", sdp: "" },
+                { type: "candidate", candidate: "not-an-envelope" },
+                { type: "offer", sdp: "a".repeat(65536) },
+                { type: "restart-request", round: 0 },
+            ]) assert.equal((await relay(signal)).code, "INVALID_SIGNAL");
+            for (let i = 3; i < 200; i++) {
+                assert.equal(await checkSocketRateLimit(caller.id + ":call:signal", 200, 10000), true);
+            }
+            assert.equal((await relay({ type: "offer", sdp: "v=0" })).code, "RATE_LIMITED");
+        });
+
+        it("does not forward a direct signal whose session expires during authorization", async (t) => {
+            const caller = await open(t, tokenA);
+            const callee = await open(t, tokenB);
+            const data = await ring(caller);
+            assert.equal((await command(callee, "call:accept", data)).success, true);
+            const originalFind = Match.findOne;
+            let authorize;
+            let started;
+            const entered = new Promise(resolve => { started = resolve; });
+            t.mock.method(Match, "findOne", () => {
+                started();
+                return new Promise(resolve => { authorize = resolve; });
+            });
+            let delivered = false;
+            callee.on("call:signal", () => { delivered = true; });
+            const pending = command(caller, "call:signal", {
+                ...data, targetUserId: calleeId, signal: { type: "offer", sdp: "v=0" },
+            });
+            await entered;
+            ioServer.sockets.sockets.get(caller.id).data.authExpiresAt = Date.now() - 1;
+            authorize(await originalFind({ userPair: Match.getCanonicalPair(callerId, calleeId), status: "active" }));
+            assert.equal((await pending).code, "CALL_NOT_FOUND");
+            assert.equal(delivered, false);
         });
 
         it("requires a current session for admission, signaling and terminal commands", async (t) => {
