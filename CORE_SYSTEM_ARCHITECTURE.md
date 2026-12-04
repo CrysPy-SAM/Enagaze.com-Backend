@@ -23,8 +23,8 @@ flowchart LR
     API <--> Redis
     Worker --> Mongo
     Redis <--> Worker
-    Client -->|Presigned PUT and photo delivery| S3
-    API -->|Inspection, proxy and cleanup| S3
+    Client -->|Presigned staging PUT and finalized photo delivery| S3
+    API -->|Bounded validation, conditional finalization, proxy and cleanup| S3
     Worker -->|Guarded cleanup| S3
     API --> FCM --> Mobile
     Mobile <-->|Intents and device token| Client
@@ -46,9 +46,16 @@ WebRTC endpoints exchange SDP and ICE over Socket.IO. STUN helps discover candid
 
 The direct-call UI enters Connected when the peer transport connects. The caller is the sole offerer. The clients order SDP and ICE candidates by negotiation round. Initial setup has a 15-second bound. A temporary disconnect has a three-second grace period, then the caller can issue up to two ICE restart offers per call, with ten seconds per attempt and a twenty-second recovery watchdog. The clients refresh ICE configuration for recovery and stop caching ephemeral TURN credentials ahead of expiry.
 
-The photo flow requests upload authorization, uploads bytes, and confirms the object. The S3-compatible adapter uses a presigned PUT. The development/mock adapter uses an Express binary upload route. Confirmation may inspect bytes and rewrite sanitized images. With a public delivery base, clients use the configured CDN or public URL. Private delivery uses an API media URL that redirects to a signed object GET. The mock path can serve bytes directly.
+The client requests upload authorization, uploads bytes, and confirms the object. The S3-compatible adapter presigns a PUT to a staging key scoped to the user. The API reads a bounded buffer, validates it, strips metadata where supported, and uses a server-signed conditional PUT to write the exact resulting bytes to a deterministic finalized key. When a PUT outcome is uncertain, confirmation may proceed only after a bounded read verifies equality with those bytes. The client receives a separate delivery URL. Public delivery uses the configured CDN or public base. Private delivery uses an API media URL that redirects to a signed GET and rejects staging keys. The development/mock adapter uses an Express binary upload route and can serve bytes directly.
 
-Replacing or deleting a managed photo records cleanup intent atomically with the profile change. Physical deletion waits until the upload authorization window has passed, verifies owner and current references, and retries through the API sweep or optional BullMQ processor. The worker needs Redis, the same MongoDB database and the same storage namespace as the API. Existing objects without a tracked intent are outside this cleanup flow. [Photo storage setup](docs/PHOTO_STORAGE_SETUP.md)
+Confirming, replacing or deleting a managed photo records corresponding cleanup intent atomically with the profile change. Cleanup verifies ownership and current references, waits out the upload authorization window and retries through the API sweep or optional BullMQ processor. The worker needs Redis, the same MongoDB database and the same storage namespace as the API. Abandoned staging uploads and objects finalized before a profile commit can fall outside this flow. The public delivery edge must also prevent staging reads independently of the API. [Photo storage setup](docs/PHOTO_STORAGE_SETUP.md)
+
+## Runtime ownership and operations
+
+- The React auth context owns account-scoped state and ignores stale requests from an earlier authentication generation. Individual feature sockets own their respective rooms and media cleanup. Android handles FCM delivery and native notification actions, then the WebView uses authenticated API and Socket.IO operations to join a call.
+- MongoDB owns profile, swipe, match, block, conversation, message, call history, notification, device-token and moderation data. Unique indexes and conditional writes protect specific operations. Multi-document relationship changes and call history do not constitute a distributed transaction with the browser, Redis, notification provider or object store.
+- Keep process probes, readiness, worker progress and media-provider failures separate in monitoring. Observe MongoDB connectivity and pool utilization, Redis errors and queue lag, pending cleanup age and storage error classes, Socket.IO disconnect causes, TURN failures and FCM delivery failure rates. Exclude bearer tokens, signed URLs and device tokens from telemetry.
+- Back up MongoDB before migrations, preserve media retention and reference integrity, and rehearse restore in isolation. The deployment runbook defines release gates and rollback sequencing for the API, worker, frontend and Android client.
 
 ## Configuration and startup
 
