@@ -210,7 +210,7 @@ export async function closeSocketRedisAdapter({ timeoutMs = 5000 } = {}) {
     adapterInstance = null;
     isConnecting = false;
 
-    if (client87sToClose.length === 0) {
+    if (clientsToClose.length === 0) {
         return;
     }
 
