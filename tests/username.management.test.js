@@ -1,11 +1,11 @@
 import { describe, it, before, after, beforeEach } from "node:test";
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import request from "supertest";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 
-import { app } from "../src/app.js";
 import { User } from "../src/models/user.model.js";
 import { getJwtSecret } from "../src/config/jwt.js";
 import { validateUsername, normalizeUsername, RESERVED_USERNAMES } from "../src/utils/usernameValidator.js";
@@ -16,6 +16,9 @@ function makeToken(payload, options = {}) {
 }
 
 describe("Username Management & 14-Day Cooldown Policy Test Suite", () => {
+    const dbName = `engaze_username_test_${randomUUID()}`;
+    let app;
+    let openedTestConnection = false;
     let userGoogleNew;
     let tokenGoogleNew;
     let userStandard;
@@ -24,29 +27,19 @@ describe("Username Management & 14-Day Cooldown Policy Test Suite", () => {
     let tokenExistingGoogle;
 
     before(async () => {
-        // Connect to in-memory/test MongoDB or existing mongoose connection
-        if (mongoose.connection.readyState !== 1) {
-            const mongoUri = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/engaze_test";
-            await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 5000 });
-        }
+        // Read the test URI before the app loads its .env file.
+        const uri = process.env.TEST_MONGO_URI?.trim();
+        assert.ok(uri, "Set TEST_MONGO_URI to a dedicated MongoDB test instance.");
+        assert.equal(mongoose.connection.readyState, 0, "Expected a disconnected Mongoose instance.");
+        await mongoose.connect(uri, { dbName, serverSelectionTimeoutMS: 5000 });
+        openedTestConnection = true;
+        assert.equal(mongoose.connection.name, dbName, "Expected the disposable username test database.");
+        ({ app } = await import("../src/app.js"));
+        await User.init();
     });
 
     beforeEach(async () => {
-        // Clean up test users
-        await User.deleteMany({
-            $or: [
-                { username: { $in: [
-                    "test_alice", "test_bob", "test_charlie", "temp_g1", "alice_new",
-                    "taken_user", "satyam", "satyam_test", "Satyam_Test", "cooldown_user", "legacy_user", "larry_new", "Legacy_Larry"
-                ] } },
-                { normalizedUsername: { $in: [
-                    "test_alice", "test_bob", "test_charlie", "temp_g1", "alice_new",
-                    "taken_user", "satyam", "satyam_test", "cooldown_user", "legacy_user", "larry_new", "legacy_larry"
-                ] } },
-            ]
-        });
-        await User.deleteMany({ googleId: { $in: ["g_test_123", "g_test_456"] } });
-        await User.deleteMany({ email: { $in: ["gnew@example.com", "gexist@example.com"] } });
+        await User.deleteMany({});
 
         // 1. First-time Google user (provisional username, usernameSetupCompleted: false)
         userGoogleNew = new User({
@@ -101,21 +94,12 @@ describe("Username Management & 14-Day Cooldown Policy Test Suite", () => {
     });
 
     after(async () => {
-        if (mongoose.connection.readyState !== 0) {
-            await User.deleteMany({
-                $or: [
-                    { username: { $in: [
-                        "test_alice", "test_bob", "test_charlie", "temp_g1", "alice_new",
-                        "taken_user", "satyam", "satyam_test", "Satyam_Test", "cooldown_user", "legacy_user", "larry_new", "Legacy_Larry"
-                    ] } },
-                    { normalizedUsername: { $in: [
-                        "test_alice", "test_bob", "test_charlie", "temp_g1", "alice_new",
-                        "taken_user", "satyam", "satyam_test", "cooldown_user", "legacy_user", "larry_new", "legacy_larry"
-                    ] } },
-                ]
-            });
-            await User.deleteMany({ googleId: { $in: ["g_test_123", "g_test_456"] } });
-            await User.deleteMany({ email: { $in: ["gnew@example.com", "gexist@example.com"] } });
+        if (!openedTestConnection) return;
+
+        try {
+            assert.equal(mongoose.connection.name, dbName, "Expected the disposable username test database.");
+            await mongoose.connection.dropDatabase();
+        } finally {
             await mongoose.disconnect();
         }
     });
