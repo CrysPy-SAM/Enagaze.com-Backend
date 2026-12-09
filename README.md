@@ -578,6 +578,21 @@ sequenceDiagram
 
 The backend has been verified using automated integration suites executed directly against both local development servers and the live Render production deployment.
 
+### Local backend test suite
+
+Start a dedicated MongoDB test instance. From the backend directory, set
+`TEST_MONGO_URI` in your shell and run `npm test`. For PowerShell with a local
+test instance on port 27017:
+
+```powershell
+$env:TEST_MONGO_URI = 'mongodb://127.0.0.1:27017'
+npm.cmd test
+```
+
+The username integration suite creates a uniquely named database, resets its
+fixtures between cases, and drops that database during teardown. The MongoDB test
+user needs permission to create and drop the disposable database.
+
 ### Live Production Verification Results
 ```text
 ================================================================================
