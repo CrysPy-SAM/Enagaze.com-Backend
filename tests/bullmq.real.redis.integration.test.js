@@ -39,7 +39,7 @@ import {
 import { dispatchMediaCleanup } from "../src/services/storage.service.js";
 
 const isIntegrationEnabled = process.env.RUN_REDIS_INTEGRATION_TESTS === "1";
-const testRedisUrl = process.env.TEST_REDIS_URL || process.env.REDIS_URL || `redis://127.0.0.1:${process.env.TEST_REDIS_PORT || "6380"}`;
+const testRedisUrl = process.env.TEST_REDIS_URL || `redis://127.0.0.1:${process.env.TEST_REDIS_PORT || "6380"}`;
 
 describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
     if (!isIntegrationEnabled) {
@@ -51,8 +51,6 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
         return;
     }
 
-    let redisProbeClient = null;
-    let isLocalRedisReachable = false;
     let producerClient = null;
     let workerClient = null;
     let testQueue = null;
@@ -63,20 +61,21 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
     const processedJobs = [];
 
     before(async () => {
-        // Probe if local Redis is actually responsive
+        const probe = new Redis(testRedisUrl, {
+            connectTimeout: 2000,
+            commandTimeout: 2000,
+            maxRetriesPerRequest: 1,
+            retryStrategy: () => null,
+            lazyConnect: true,
+        });
+        probe.on("error", () => {});
         try {
-            redisProbeClient = new Redis(testRedisUrl, {
-                connectTimeout: 2000,
-                maxRetriesPerRequest: 1,
-                lazyConnect: true,
-            });
-            redisProbeClient.on("error", () => {});
-            await redisProbeClient.connect();
-            const pong = await redisProbeClient.ping();
-            isLocalRedisReachable = pong === "PONG";
-        } catch (probeErr) {
-            isLocalRedisReachable = false;
-            console.warn(`[IntegrationTest] Local Redis probe failed (${probeErr.message}). Tests will assert graceful degradation.`);
+            await probe.connect();
+            assert.equal(await probe.ping(), "PONG");
+        } catch {
+            throw new Error("Redis integration is enabled but its test server is unavailable. Check TEST_REDIS_URL and start the isolated Redis service.");
+        } finally {
+            probe.disconnect();
         }
     });
 
@@ -112,21 +111,9 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
             } catch (_) {}
             producerClient = null;
         }
-
-        if (redisProbeClient) {
-            try {
-                await redisProbeClient.quit();
-            } catch (_) {}
-            redisProbeClient = null;
-        }
     });
 
-    it("Requirement 1: Generates a valid colon-free job ID that BullMQ Queue.add accepts", async (t) => {
-        if (!isLocalRedisReachable) {
-            t.skip("Local Redis server not reachable on " + testRedisUrl);
-            return;
-        }
-
+    it("Requirement 1: Generates a valid colon-free job ID that BullMQ Queue.add accepts", async () => {
         const producerOpts = getProducerConnectionConfig({ url: testRedisUrl, tls: false });
         const { url: pUrl, ...pRedisOpts } = producerOpts;
         producerClient = new Redis(pUrl, pRedisOpts);
@@ -157,11 +144,8 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
         assert.equal(job.id, customJobId);
     });
 
-    it("Requirement 2: Real BullMQ Worker picks up the job and processes it to completion", async (t) => {
-        if (!isLocalRedisReachable || !testQueue) {
-            t.skip("Local Redis server not reachable on " + testRedisUrl);
-            return;
-        }
+    it("Requirement 2: Real BullMQ Worker picks up the job and processes it to completion", async () => {
+        assert.ok(testQueue, "Expected the test queue from the job submission test");
 
         const workerOpts = getWorkerConnectionConfig({ url: testRedisUrl, tls: false });
         const { url: wUrl, ...wRedisOpts } = workerOpts;
@@ -202,11 +186,8 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
         assert.equal(processedJobs[0].data.key, "profile-photos/testuser1/avatar.webp");
     });
 
-    it("Requirement 3: Submitting duplicate job with same custom jobId follows BullMQ deduplication", async (t) => {
-        if (!isLocalRedisReachable || !testQueue) {
-            t.skip("Local Redis server not reachable on " + testRedisUrl);
-            return;
-        }
+    it("Requirement 3: Submitting duplicate job with same custom jobId follows BullMQ deduplication", async () => {
+        assert.ok(testQueue, "Expected the test queue from the job submission test");
 
         const testKey = "profile-photos/testuser1/avatar.webp";
         const testUserId = "testuser1";
@@ -229,11 +210,8 @@ describe("Phase 4A.2: Real Redis + BullMQ Integration Suite (Opt-in)", () => {
         assert.equal(processedJobs.length, 1);
     });
 
-    it("Requirement 4: Real Queue and Worker close cleanly without leaving orphan connections", async (t) => {
-        if (!isLocalRedisReachable || !testWorker || !testQueue) {
-            t.skip("Local Redis server not reachable on " + testRedisUrl);
-            return;
-        }
+    it("Requirement 4: Real Queue and Worker close cleanly without leaving orphan connections", async () => {
+        assert.ok(testWorker && testQueue, "Expected the test queue and worker to be active");
 
         await assert.doesNotReject(async () => {
             await testWorker.close();

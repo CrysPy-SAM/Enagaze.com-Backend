@@ -28,6 +28,16 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
     env:
       NODE_ENV: test
       JWT_SECRET: ci-test-jwt-secret-minimum-32-characters-long!
@@ -51,4 +61,10 @@ jobs:
 
       - name: Run backend test suite
         run: npm test
+
+      - name: Run Redis and BullMQ integration tests
+        env:
+          RUN_REDIS_INTEGRATION_TESTS: "1"
+          TEST_REDIS_URL: redis://127.0.0.1:6380
+        run: npm run test:redis-integration
 
