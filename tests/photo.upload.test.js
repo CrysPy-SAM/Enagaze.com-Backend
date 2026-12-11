@@ -862,7 +862,7 @@ describe("Prompt 14: Safe Profile Image Upload Pipeline Suite", () => {
             });
             try {
                 const mediaUrl = key => "/api/v1/users/profile/photo/media/" + encodeURIComponent(key);
-                for (const key of ["fixture/unrelated.jpg", `profile-photos/${userAliceId}/upload-staging.jpg`]) {
+                for (const key of ["fixture/unrelated.jpg", `profile-photos/${userAliceId}/upload-staging.jpg`, `profile-photo-uploads/${userAliceId}/staging.jpg`]) {
                     const response = await request(app).get(mediaUrl(key));
                     assert.equal(response.status, 404);
                 }
