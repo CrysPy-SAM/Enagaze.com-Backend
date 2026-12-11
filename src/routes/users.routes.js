@@ -1,6 +1,7 @@
 import express, { Router } from "express";
 import {
     login,
+    logout,
     register,
     getMyProfile,
     updateMyProfile,
@@ -42,6 +43,7 @@ const router = Router();
 
 // Public auth endpoints with differentiated brute-force protection
 router.route("/login").post(loginIpLimiter, loginAccountLimiter, login);
+router.route("/logout").post(protect, logout);
 router.route("/register").post(registerLimiter, register);
 router.route("/google-login").post(googleLoginLimiter, googleLogin);
 
