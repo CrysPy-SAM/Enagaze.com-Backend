@@ -333,7 +333,8 @@ export class StorageUnavailableAdapter {
 function finalizedPhotoKey(uploadKey) {
     const slash = uploadKey.lastIndexOf("/");
     const extension = /\.(jpe?g|png|webp)$/i.exec(uploadKey)?.[0] || "";
-    return uploadKey.slice(0, slash + 1) + "final-" + sha256Hex(uploadKey) + extension;
+    const ownerPrefix = uploadKey.slice(0, slash + 1).replace(/^profile-photo-uploads\//, "profile-photos/");
+    return ownerPrefix + "final-" + sha256Hex(uploadKey) + extension;
 }
 
 function cloudPhotoUrl(adapter, key) {
@@ -358,7 +359,7 @@ export class S3StorageAdapter {
         this.fetchFn = options.fetchFn || globalThis.fetch;
     }
 
-    async createPresignedUpload(user, key, mimeType, maxBytes, targetIndex) {
+    async createPresignedUpload(user, key, mimeType, maxBytes, targetIndex, fileSize) {
         const expiresAt = Date.now() + UPLOAD_TOKEN_TTL_SECONDS * 1000;
         const uploadToken = createUploadToken({
             userId: user._id,
@@ -373,6 +374,7 @@ export class S3StorageAdapter {
             config: this.config,
             key,
             contentType: mimeType,
+            contentLength: fileSize,
             expiresInSeconds: UPLOAD_TOKEN_TTL_SECONDS,
         });
 
@@ -657,7 +659,7 @@ export async function requestPhotoUploadAuthorization(user, payload) {
         throw new Error("Invalid or unsupported content type. Allowed formats: image/jpeg, image/png, image/webp");
     }
 
-    if (!fileSize || typeof fileSize !== "number" || fileSize <= 0) {
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
         throw new Error("Invalid file size parameter");
     }
 
@@ -670,8 +672,8 @@ export async function requestPhotoUploadAuthorization(user, payload) {
     }
 
     const generatedKey = generatePhotoKey(user._id, contentType);
-    const key = adapter.name === "mock" ? generatedKey : generatedKey.replace(/([^/]+)$/, "upload-$1");
-    return adapter.createPresignedUpload(user, key, contentType, MAX_PHOTO_BYTES, targetIndex);
+    const key = adapter.name === "mock" ? generatedKey : generatedKey.replace(/^profile-photos\//, "profile-photo-uploads/");
+    return adapter.createPresignedUpload(user, key, contentType, MAX_PHOTO_BYTES, targetIndex, fileSize);
 }
 
 // MongoDB already holds the intent. BullMQ is an optional accelerator.
