@@ -373,8 +373,8 @@ const getMessages = async (req, res) => {
             }
         }
 
-        if (conversation.match) {
-            const match = await Match.findById(conversation.match).select("status");
+        {
+            const match = conversation.match ? await Match.findById(conversation.match).select("status") : null;
             if (match && match.status === "unmatched") {
                 return res.status(httpStatus.FORBIDDEN).json({
                     success: false,
@@ -382,7 +382,7 @@ const getMessages = async (req, res) => {
                     message: "This match has been unmatched.",
                 });
             }
-            if (match && match.status !== "active") {
+            if (match?.status !== "active") {
                 return res.status(httpStatus.FORBIDDEN).json({
                     success: false,
                     code: "MATCH_NOT_ACTIVE",
@@ -593,8 +593,8 @@ const markConversationAsRead = async (req, res) => {
             }
         }
 
-        if (conversation.match) {
-            const match = await Match.findById(conversation.match).select("status");
+        {
+            const match = conversation.match ? await Match.findById(conversation.match).select("status") : null;
             if (match && match.status === "unmatched") {
                 return res.status(httpStatus.FORBIDDEN).json({
                     success: false,
@@ -602,7 +602,7 @@ const markConversationAsRead = async (req, res) => {
                     message: "This match has been unmatched.",
                 });
             }
-            if (match && match.status !== "active") {
+            if (match?.status !== "active") {
                 return res.status(httpStatus.FORBIDDEN).json({
                     success: false,
                     code: "MATCH_NOT_ACTIVE",
