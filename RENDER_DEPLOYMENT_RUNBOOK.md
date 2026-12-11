@@ -149,10 +149,17 @@ the live reference check. Existing jobs without a durable intent are skipped.
 
 ### Photo storage release gate
 
+Before updating the API, authorize both `profile-photo-uploads/` and
+`profile-photos/` for the storage role. Give the cleanup worker delete access
+to those same managed prefixes. Deny anonymous staging reads at the delivery
+edge and scope abandoned-upload expiry to `profile-photo-uploads/`.
+
 In an isolated bucket, verify that signed staging PUTs cannot write finalized
 keys, that the provider atomically enforces `If-None-Match: *` on the server's
 finalized PUT, and that a conditional conflict leaves the first committed bytes
-intact. The API requires staging reads and finalized conditional writes and
+intact. Verify that the provider rejects PUTs whose body length differs from the
+signed length using a disposable bucket and the shipped browser and WebView.
+The API requires staging reads and finalized conditional writes and
 reads. The cleanup identity also needs delete permissions in the managed scope.
 
 Verify that the delivery edge cannot read staging keys, including when the
