@@ -5,6 +5,8 @@ import { getPresenceForViewer } from "../services/presence.service.js";
 import httpStatus from "http-status";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { randomUUID } from "node:crypto";
+import { DeviceToken } from "../models/deviceToken.model.js";
 import { OAuth2Client } from "google-auth-library";
 import { User, evaluateAccountStatus, resolveAuthenticationAccount } from "../models/user.model.js";
 import { getJwtSecret, getJwtExpirySeconds } from "../config/jwt.js";
@@ -19,8 +21,27 @@ const generateToken = (user) => {
     return jwt.sign(
         { id: user._id, username: user.username },
         getJwtSecret(),
-        { expiresIn: getJwtExpirySeconds() }
+        { expiresIn: getJwtExpirySeconds(), jwtid: randomUUID() }
     );
+};
+
+const logout = async (req, res) => {
+    try {
+        const { digest, expiresAt } = req.auth;
+        await User.updateOne({ _id: req.user._id }, { $pull: { revokedAuthTokens: { expiresAt: { $lte: new Date() } } } });
+        await User.updateOne({ _id: req.user._id }, { $addToSet: { revokedAuthTokens: { digest, expiresAt } } });
+        getIO()?.in(`auth-session:${digest}`).disconnectSockets(true);
+
+        const token = req.body?.deviceToken;
+        if (typeof token === "string" && token.length > 0 && token.length <= 4096) {
+            await DeviceToken.deactivateToken(token, req.user._id).catch(() => {
+                console.warn("Could not deactivate push registration during logout.");
+            });
+        }
+        return res.status(httpStatus.NO_CONTENT).end();
+    } catch {
+        return res.status(httpStatus.SERVICE_UNAVAILABLE).json({ success: false, message: "Could not end the session. Please retry." });
+    }
 };
 
 // ==========================================
@@ -1131,6 +1152,7 @@ const updateUsername = async (req, res) => {
 
 export {
     login,
+    logout,
     register,
     getMyProfile,
     updateMyProfile,
