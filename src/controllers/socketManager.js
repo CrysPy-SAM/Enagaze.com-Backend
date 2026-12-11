@@ -8,7 +8,7 @@ import { Message } from "../models/message.model.js";
 import { Match } from "../models/match.model.js";
 import { Block } from "../models/block.model.js";
 import { registerRandomCallHandlers, terminateUserRandomCallsAndQueues } from "./randomCallManager.js";
-import { getJwtSecret } from "../config/jwt.js";
+import { authTokenDigest, getJwtSecret, isAuthTokenRevoked } from "../config/jwt.js";
 import { corsOptions } from "../config/cors.js";
 import { toMessageDto, toPublicProfile } from "../serializers/profile.serializer.js";
 import { checkUserEligibility } from "../services/eligibility.service.js";
@@ -273,9 +273,11 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
             const accountQuery = User.findById(decoded.id);
             const user = typeof accountQuery?.select === "function"
-                ? await accountQuery.select("status suspensionExpiresAt suspensionReason bannedAt banReason")
+                ? await accountQuery.select("status suspensionExpiresAt suspensionReason bannedAt banReason +revokedAuthTokens")
                 : await accountQuery;
             if (!user) return next(new Error("Authentication error: Account not found"));
+            const digest = authTokenDigest(token);
+            if (isAuthTokenRevoked(user, digest)) return next(new Error("Authentication error: Session ended"));
 
             const accountStatus = evaluateAccountStatus(user);
             if (!accountStatus.allowed) {
@@ -283,6 +285,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             }
 
             socket.data.authExpiresAt = decoded.exp * 1000;
+            socket.data.authDigest = digest;
             if (socket.data.authExpiresAt <= Date.now()) {
                 return next(new Error("Authentication error: Invalid or expired token"));
             }
@@ -450,15 +453,15 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 }
 
                 // Verify match status if conversation is linked to a match
-                if (conversation.match && mongoose.connection.readyState !== 0) {
-                    const match = await Match.findById(conversation.match).select("status");
+                if (process.env.NODE_ENV !== "test" || mongoose.connection.readyState !== 0) {
+                    const match = conversation.match ? await Match.findById(conversation.match).select("status") : null;
                     if (match && match.status === "unmatched") {
                         const err = { code: "MATCH_UNMATCHED", message: "This match has been unmatched" };
                         socket.emit("chat:error", err);
                         if (typeof ack === "function") ack({ success: false, ...err });
                         return;
                     }
-                    if (match && match.status !== "active") {
+                    if (match?.status !== "active") {
                         const err = { code: "MATCH_NOT_ACTIVE", message: "An active accepted connection is required for private chat" };
                         socket.emit("chat:error", err);
                         if (typeof ack === "function") ack({ success: false, ...err });
@@ -665,10 +668,11 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     }
                 }
 
-                if (conversation.match && mongoose.connection.readyState !== 0) {
-                    const match = await Match.findById(conversation.match).select("status");
-                    if (match && match.status === "unmatched") {
-                        const err = { code: "MATCH_UNMATCHED", message: "This match has been unmatched" };
+                if (process.env.NODE_ENV !== "test" || mongoose.connection.readyState !== 0) {
+                    const match = conversation.match ? await Match.findById(conversation.match).select("status") : null;
+                    if (match?.status !== "active") {
+                        const code = match?.status === "unmatched" ? "MATCH_UNMATCHED" : "MATCH_NOT_ACTIVE";
+                        const err = { code, message: "An active accepted connection is required for private chat" };
                         socket.emit("chat:error", err);
                         if (typeof ack === "function") ack({ success: false, ...err });
                         return;
@@ -1081,10 +1085,11 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     }
                 }
 
-                if (conversation.match && mongoose.connection.readyState !== 0) {
-                    const match = await Match.findById(conversation.match).select("status");
-                    if (match && match.status === "unmatched") {
-                        if (typeof ack === "function") ack({ success: false, code: "MATCH_UNMATCHED" });
+                if (process.env.NODE_ENV !== "test" || mongoose.connection.readyState !== 0) {
+                    const match = conversation.match ? await Match.findById(conversation.match).select("status") : null;
+                    if (match?.status !== "active") {
+                        const code = match?.status === "unmatched" ? "MATCH_UNMATCHED" : "MATCH_NOT_ACTIVE";
+                        if (typeof ack === "function") ack({ success: false, code });
                         return;
                     }
                 }
@@ -1476,6 +1481,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
         expireSession();
         if (socket.connected) {
+            socket.join(`auth-session:${socket.data.authDigest}`);
             socket.join(`user:${socket.userId}`);
             presenceRegistration = Promise.resolve(userConnected(socket.userId, socket.id))
                 .then((wasOffline) => {
