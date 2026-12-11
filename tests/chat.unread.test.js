@@ -201,7 +201,7 @@ describe("Phase 1: Persistent Unread Message Tracking & Unread Count API Suite",
             then: (resolve) => resolve(inMemoryMatches),
         });
         Match.findById = (id) => {
-            const found = inMemoryMatches.find((m) => m._id.toString() === id.toString()) || null;
+            const found = inMemoryMatches.find((m) => m._id.toString() === (id?._id || id).toString()) || null;
             return {
                 select: () => Promise.resolve(found),
                 populate: () => Promise.resolve(found),
