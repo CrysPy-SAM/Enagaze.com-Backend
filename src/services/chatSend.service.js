@@ -71,7 +71,7 @@ export async function sendChatMessage({ conversationId, sender, content, clientT
     ]);
     if (blocked) return { error: "BLOCKED_USER" };
     if (match?.status === "unmatched") return { error: "MATCH_UNMATCHED" };
-    if (match && match.status !== "active") return { error: "MATCH_NOT_ACTIVE" };
+    if (match?.status !== "active") return { error: "MATCH_NOT_ACTIVE" };
 
     const key = { conversation: conversationId, sender: senderId, clientTempId };
     const findExisting = () => Message.findOne(key).populate({ path: "sender", select: "name photos" });
