@@ -31,7 +31,7 @@ Engaze.com employs a secure, direct-to-bucket upload architecture:
 ### Security Invariants
 - **No Direct Secret Sharing**: S3/R2 access keys and secret keys **never** reach the frontend or client.
 - **Fail-Closed by Design**: If cloud storage credentials are not configured, the backend returns `HTTP 503 Service Unavailable` with `STORAGE_UNAVAILABLE`. It never falls back to mock storage in production, and never writes invalid URLs to MongoDB.
-- **User and key binding.** An HMAC upload token binds the staging key, owner, expiration, size and MIME. Newly issued cloud PUTs target an `upload-` basename under the owner's managed prefix.
+- **User and key binding.** An HMAC upload token binds the staging key, owner, expiration, size limit and MIME. Newly issued cloud PUTs target a user-scoped key under `profile-photo-uploads/` and bind the exact file size.
 - **Validation and publication.** The API checks metadata, reads a bounded buffer, validates the source image and strips supported metadata. It writes the resulting bytes at a separate `final-` key with `If-None-Match: *`. A failed or ambiguous final write requires a byte match before profile publication. Verify this conditional operation against the exact provider during release qualification.
 - **Delivery and cleanup.** The API media route only signs managed, nonstaging keys. Configure the bucket and CDN to reject anonymous staging reads. Confirmation, replacement and deletion save relevant cleanup intent with the profile update. Guarded cleanup waits for expiry and verifies the key against current references. Abandoned uploads and unreferenced finalizations without intent require a separately approved inventory or retention procedure. [Deployment gate](../RENDER_DEPLOYMENT_RUNBOOK.md#photo-storage-release-gate)
 
@@ -164,17 +164,19 @@ Create a dedicated IAM user or role for the backend with the following minimal p
       "Action": [
         "s3:PutObject",
         "s3:GetObject",
-        "s3:HeadObject",
         "s3:DeleteObject"
       ],
-      "Resource": "arn:aws:s3:::engaze-profile-photos/profile-photos/*"
+      "Resource": [
+        "arn:aws:s3:::engaze-profile-photos/profile-photos/*",
+        "arn:aws:s3:::engaze-profile-photos/profile-photo-uploads/*"
+      ]
     }
   ]
 }
 ```
 
 > [!IMPORTANT]
-> The backend only needs access to `profile-photos/*`. Do not grant wildcard `s3:*` or bucket deletion permissions.
+> Grant the two managed prefixes before rolling out the backend. Keep staging objects outside public bucket and CDN delivery. S3 authorizes HEAD through `s3:GetObject`.
 
 ---
 
@@ -185,11 +187,16 @@ change. The API sweep retries due work even when Redis is unavailable. The
 optional BullMQ worker needs Redis, the API's MongoDB database and its S3
 storage namespace. Both deletion paths check ownership and current references.
 
-A presigned upload abandoned before confirmation can leave an object with no
-cleanup intent. The live application does not scan the bucket for such objects.
-Avoid attaching a blanket expiration policy to the live profile photo prefix.
-Any future abandoned-upload policy needs a way to distinguish staged objects
-from confirmed ones. See the [canonical architecture](../CORE_SYSTEM_ARCHITECTURE.md).
+A presigned PUT binds the exact byte length declared at authorization. Clients
+should send a binary File or Blob so the browser supplies Content-Length.
+Qualify the signed PUT in the actual S3-compatible provider and mobile WebView.
+
+Configure a lifecycle expiration rule scoped to `profile-photo-uploads/`
+with a retention period longer than the upload and confirmation window.
+This covers abandoned staging objects with no application cleanup intent.
+Previously issued staging keys and orphaned finalizations require inventory
+review. Keep `profile-photos/` outside this rule because it contains live and
+legacy objects. See the [canonical architecture](../CORE_SYSTEM_ARCHITECTURE.md).
 
 ---
 
