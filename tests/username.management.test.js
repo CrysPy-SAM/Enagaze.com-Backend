@@ -408,6 +408,15 @@ describe("Username Management & 14-Day Cooldown Policy Test Suite", () => {
     // 5. Protected Route Gating Before Username Setup
     // =========================================================================
     describe("5. Protected Route Access Gating", () => {
+        it("revokes the logged-out bearer while another session remains authorized", async () => {
+            const otherSession = makeToken({ id: userStandard._id.toString(), username: userStandard.username }, { jwtid: randomUUID() });
+            await request(app).post("/api/v1/users/logout")
+                .set("Authorization", `Bearer ${tokenStandard}`).expect(204);
+            await request(app).get("/api/v1/users/profile/me")
+                .set("Authorization", `Bearer ${tokenStandard}`).expect(401);
+            await request(app).get("/api/v1/users/profile/me")
+                .set("Authorization", `Bearer ${otherSession}`).expect(200);
+        });
         it("blocks user with usernameSetupCompleted: false from accessing discovery feed (HTTP 403)", async () => {
             const res = await request(app)
                 .get("/api/v1/discovery")
