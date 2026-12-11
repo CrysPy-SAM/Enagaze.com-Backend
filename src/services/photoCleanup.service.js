@@ -3,13 +3,16 @@ import { User } from "../models/user.model.js";
 export const PHOTO_UPLOAD_TTL_SECONDS = 300;
 const CLEANUP_RETRY_MS = 60_000;
 const KEY_PATTERN = /^profile-photos\/([\da-f]{24})\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/;
+const STAGING_KEY_PATTERN = /^profile-photo-uploads\/([\da-f]{24})\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/;
 
 export function isManagedPhotoKey(key) {
     return typeof key === "string" && KEY_PATTERN.test(key);
 }
 
 export function ownsPhotoKey(key, userId) {
-    return typeof key === "string" && KEY_PATTERN.exec(key)?.[1] === String(userId);
+    if (typeof key !== "string") return false;
+    const owner = KEY_PATTERN.exec(key)?.[1] || STAGING_KEY_PATTERN.exec(key)?.[1];
+    return owner === String(userId);
 }
 
 export function extractPhotoKey(value) {
@@ -20,8 +23,8 @@ export function extractPhotoKey(value) {
         let path = decodeURIComponent(url.pathname);
         // The legacy private media route decodes its already decoded route parameter.
         if (path.includes("/api/v1/users/profile/photo/media/")) path = decodeURIComponent(path);
-        const key = path.match(/\/(profile-photos\/[^/]+\/[^/]+)$/)?.[1];
-        return isManagedPhotoKey(key) ? key : null;
+        const key = path.match(/\/(profile-(?:photos|photo-uploads)\/[^/]+\/[^/]+)$/)?.[1];
+        return isManagedPhotoKey(key) || (key && STAGING_KEY_PATTERN.test(key)) ? key : null;
     } catch {
         return null;
     }
