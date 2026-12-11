@@ -105,6 +105,11 @@ const userSchema = new Schema(
             type: [{ _id: false, key: String, dueAt: Date }],
             default: [],
         },
+        revokedAuthTokens: {
+            type: [{ _id: false, digest: String, expiresAt: Date }],
+            default: [],
+            select: false,
+        },
         interests: {
             type: [String],
             default: []
@@ -174,6 +179,7 @@ const userSchema = new Schema(
                 delete ret.token;
                 delete ret.__v;
                 delete ret.photoCleanup;
+                delete ret.revokedAuthTokens;
                 return ret;
             }
         },
@@ -184,6 +190,7 @@ const userSchema = new Schema(
                 delete ret.token;
                 delete ret.__v;
                 delete ret.photoCleanup;
+                delete ret.revokedAuthTokens;
                 return ret;
             }
         }
@@ -198,14 +205,13 @@ userSchema.virtual("age").get(function() {
 });
 
 // Pre-save middleware to synchronize normalizedUsername and defaults
-userSchema.pre("save", function(next) {
+userSchema.pre("save", function() {
     if (this.username) {
         this.normalizedUsername = this.username.trim().toLowerCase();
     }
     if (this.usernameSetupCompleted === undefined || this.usernameSetupCompleted === null) {
         this.usernameSetupCompleted = true;
     }
-    next();
 });
 
 // Indexes for People Discovery and Instagram-style search performance
