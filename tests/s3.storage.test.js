@@ -28,12 +28,17 @@ import {
     sha256Hex,
 } from "../src/services/s3Signer.service.js";
 
-const publishedKeyFor = (key) => key.slice(0, key.lastIndexOf("/") + 1) +
+const publishedKeyFor = (key) => key.slice(0, key.lastIndexOf("/") + 1).replace(/^profile-photo-uploads\//, "profile-photos/") +
     "final-" + sha256Hex(key) + /\.(jpe?g|png|webp)$/i.exec(key)[0];
 
 describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Suite", () => {
     const userAliceId = new mongoose.Types.ObjectId("65cb11111111111111111111");
     const userBobId = new mongoose.Types.ObjectId("65cb22222222222222222222");
+
+    it("recognizes staging URLs as managed objects for profile mutation checks", () => {
+        const key = `profile-photo-uploads/${userAliceId}/fixture.jpg`;
+        assert.equal(extractPhotoKey(`https://photos.engaze.com/${key}`), key);
+    });
 
     let originalEnv;
     let mockAlice;
@@ -379,10 +384,10 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             });
 
             assert.equal(authResult.provider, "s3");
-            assert.ok(authResult.uploadUrl.startsWith("https://engaze-profile-photos.s3.amazonaws.com/profile-photos/"));
+            assert.ok(authResult.uploadUrl.startsWith("https://engaze-profile-photos.s3.amazonaws.com/profile-photo-uploads/"));
             assert.ok(authResult.uploadUrl.includes("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
             assert.ok(authResult.uploadUrl.includes("X-Amz-Credential="));
-            assert.ok(authResult.uploadUrl.includes("X-Amz-SignedHeaders=content-type%3Bhost"));
+            assert.ok(authResult.uploadUrl.includes("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"));
             assert.ok(authResult.uploadUrl.includes("X-Amz-Signature="));
             assert.ok(authResult.uploadUrl.includes("X-Amz-Expires=300"));
 
@@ -410,10 +415,25 @@ describe("Prompt 16: Production-Ready S3/R2 Profile Photo Storage Integration Su
             });
 
             assert.equal(authResult.provider, "r2");
-            assert.ok(authResult.uploadUrl.startsWith("https://0123456789abcdef.r2.cloudflarestorage.com/engaze-r2-photos/profile-photos/"));
+            assert.ok(authResult.uploadUrl.startsWith("https://0123456789abcdef.r2.cloudflarestorage.com/engaze-r2-photos/profile-photo-uploads/"));
+            assert.equal(new URL(authResult.uploadUrl).searchParams.get("X-Amz-SignedHeaders"), "content-length;content-type;host");
             assert.ok(authResult.uploadUrl.includes("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
             assert.ok(authResult.uploadUrl.includes("auto%2Fs3%2Faws4_request"));
             assert.ok(authResult.publicUrl.startsWith("https://photos.engaze.com/profile-photos/"));
+        });
+
+        it("includes the exact content length in the upload signature", () => {
+            const options = {
+                config: s3Adapter.config,
+                key: "profile-photo-uploads/fixture/test.jpg",
+                contentType: "image/jpeg",
+                date: new Date("2026-01-01T00:00:00Z"),
+            };
+            const signature = (contentLength) => new URL(generatePresignedPutUrl({
+                ...options, contentLength,
+            })).searchParams.get("X-Amz-Signature");
+            assert.notEqual(signature(128), signature(129));
+            assert.throws(() => signature(128.5), /invalid content length/);
         });
 
         it("rejects unauthorized MIME types before generating presigned URL", async () => {
