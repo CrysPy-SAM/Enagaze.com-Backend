@@ -2,7 +2,7 @@ import jwt from "jsonwebtoken";
 import crypto from "crypto";
 import httpStatus from "http-status";
 import { User, evaluateAccountStatus, resolveAuthenticationAccount } from "../models/user.model.js";
-import { getJwtSecret } from "../config/jwt.js";
+import { authTokenDigest, getJwtSecret, isAuthTokenRevoked } from "../config/jwt.js";
 
 const safeCompare = (provided, expected) => {
     if (typeof provided !== "string" || typeof expected !== "string") return false;
@@ -30,7 +30,15 @@ export const protect = async (req, res, next) => {
     try {
         const decoded = jwt.verify(token, getJwtSecret());
 
-        const user = await resolveAuthenticationAccount(await User.findById(decoded.id).select("-password"));
+        if (!Number.isSafeInteger(decoded.exp) || !Number.isSafeInteger(decoded.exp * 1000)) {
+            return res.status(httpStatus.UNAUTHORIZED).json({ success: false, message: "Invalid authentication token." });
+        }
+        const digest = authTokenDigest(token);
+        const account = await User.findById(decoded.id).select("-password +revokedAuthTokens");
+        if (account && isAuthTokenRevoked(account, digest)) {
+            return res.status(httpStatus.UNAUTHORIZED).json({ success: false, message: "Session expired. Please log in again." });
+        }
+        const user = await resolveAuthenticationAccount(account);
         if (!user) {
             return res.status(httpStatus.UNAUTHORIZED).json({
                 success: false,
@@ -54,6 +62,7 @@ export const protect = async (req, res, next) => {
         }
 
         req.user = user;
+        req.auth = { digest, expiresAt: new Date(decoded.exp * 1000) };
         next();
     } catch (err) {
         if (err.name === "TokenExpiredError") {
@@ -98,8 +107,8 @@ export const optionalAuth = async (req, res, next) => {
     }
     try {
         const decoded = jwt.verify(token, getJwtSecret());
-        const user = await User.findById(decoded.id).select("-password");
-        if (user) {
+        const user = await User.findById(decoded.id).select("-password +revokedAuthTokens");
+        if (user && Number.isSafeInteger(decoded.exp) && !isAuthTokenRevoked(user, authTokenDigest(token))) {
             req.user = user;
         }
     } catch (_) {
