@@ -114,6 +114,7 @@ export function resolveEndpoint(config, key) {
  * @param {object} params.config Validated storage config
  * @param {string} params.key Object key
  * @param {string} params.contentType Authorized MIME type (e.g. image/jpeg)
+ * @param {number} [params.contentLength] Exact length of the upload body
  * @param {number} [params.expiresInSeconds=300] URL TTL (default 5 minutes)
  * @param {Date} [params.date=new Date()]
  * @returns {string} Presigned upload URL
@@ -122,6 +123,7 @@ export function generatePresignedPutUrl({
     config,
     key,
     contentType,
+    contentLength,
     expiresInSeconds = 300,
     date = new Date(),
 }) {
@@ -134,6 +136,9 @@ export function generatePresignedPutUrl({
     if (!contentType) {
         throw new Error("Cannot generate presigned upload URL: missing contentType");
     }
+    if (contentLength !== undefined && (!Number.isSafeInteger(contentLength) || contentLength <= 0)) {
+        throw new Error("Cannot generate presigned upload URL: invalid content length");
+    }
 
     const amzDate = date.toISOString().replace(/[:-]|\.\d{3}/g, "");
     const dateStamp = amzDate.substring(0, 8);
@@ -142,6 +147,7 @@ export function generatePresignedPutUrl({
 
     const { protocol, host, path } = resolveEndpoint(config, key);
     const canonicalUri = uriEncode(path, false);
+    const signedHeaders = contentLength === undefined ? "content-type;host" : "content-length;content-type;host";
 
     // Query parameters for presigning (must be sorted alphabetically by encoded key)
     const queryParams = {
@@ -149,7 +155,7 @@ export function generatePresignedPutUrl({
         "X-Amz-Credential": `${config.accessKeyId}/${credentialScope}`,
         "X-Amz-Date": amzDate,
         "X-Amz-Expires": String(expiresInSeconds),
-        "X-Amz-SignedHeaders": "content-type;host",
+        "X-Amz-SignedHeaders": signedHeaders,
     };
 
     const sortedKeys = Object.keys(queryParams).sort();
@@ -161,8 +167,8 @@ export function generatePresignedPutUrl({
     const normalizedHost = host.trim().toLowerCase();
 
     // Canonical headers must be sorted by lowercase name with trailing newline
-    const canonicalHeaders = `content-type:${normalizedContentType}\nhost:${normalizedHost}\n`;
-    const signedHeaders = "content-type;host";
+    const lengthHeader = contentLength === undefined ? "" : `content-length:${contentLength}\n`;
+    const canonicalHeaders = `${lengthHeader}content-type:${normalizedContentType}\nhost:${normalizedHost}\n`;
     const payloadHash = "UNSIGNED-PAYLOAD";
 
     const canonicalRequest = [
