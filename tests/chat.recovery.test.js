@@ -629,6 +629,23 @@ describe("Prompt 9: Reliable Chat Reconnect, Acknowledgement Retry & Message Rec
 
             clientA.disconnect();
         });
+
+        it("denies history, sends and room admission when the linked match is missing", async () => {
+            inMemoryMatches.splice(0);
+            await request(app).get(`/api/v1/conversations/${testConversationId}/messages`)
+                .set("Authorization", `Bearer ${tokenA}`).expect(403);
+            await request(app).post(`/api/v1/conversations/${testConversationId}/messages`)
+                .set("Authorization", `Bearer ${tokenA}`)
+                .send({ content: "Fixture message", clientTempId: "missing-match" }).expect(403);
+
+            const { client } = await connectClient(port, { auth: { token: tokenA } });
+            try {
+                const result = await client.timeout(2000).emitWithAck("chat:join", { conversationId: testConversationId });
+                assert.equal(result.code, "MATCH_NOT_ACTIVE");
+            } finally {
+                client.disconnect();
+            }
+        });
     });
 
     // =========================================================================
