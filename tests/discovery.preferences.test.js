@@ -32,6 +32,7 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
     let originalUserCountDocuments;
     let originalSwipeFind;
     let originalMatchFind;
+    let originalMatchFindById;
     let originalBlockGetBlockedUserIds;
     let originalBlockIsBlockedBidirectional;
     let originalConvFindById;
@@ -118,6 +119,7 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
         originalUserCountDocuments = User.countDocuments;
         originalSwipeFind = Swipe.find;
         originalMatchFind = Match.find;
+        originalMatchFindById = Match.findById;
         originalBlockGetBlockedUserIds = Block.getBlockedUserIds;
         originalBlockIsBlockedBidirectional = Block.isBlockedBidirectional;
         originalConvFindById = Conversation.findById;
@@ -133,6 +135,7 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
         User.countDocuments = originalUserCountDocuments;
         Swipe.find = originalSwipeFind;
         Match.find = originalMatchFind;
+        Match.findById = originalMatchFindById;
         Block.getBlockedUserIds = originalBlockGetBlockedUserIds;
         Block.isBlockedBidirectional = originalBlockIsBlockedBidirectional;
         Conversation.findById = originalConvFindById;
@@ -619,11 +622,13 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
         const convId = new mongoose.Types.ObjectId("65cbc0000000000000000001");
         const mockConv = {
             _id: convId,
+            match: new mongoose.Types.ObjectId(),
             participants: [userAId, userBId],
         };
 
         beforeEach(() => {
             Conversation.findById = () => Promise.resolve(mockConv);
+            Match.findById = () => ({ select: async () => ({ status: "active" }) });
         });
 
         it("rejects malformed before parameter with 400 Bad Request", async () => {
