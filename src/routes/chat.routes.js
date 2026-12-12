@@ -13,6 +13,7 @@ import {
 } from "../controllers/chat.controller.js";
 import { protect } from "../middlewares/auth.middleware.js";
 import { requireEligibility } from "../services/eligibility.service.js";
+import { handleMiniDate } from "../controllers/miniDate.controller.js";
 
 const router = Router();
 
@@ -27,6 +28,7 @@ router.route("/:conversationId/messages")
     .get(getMessages)
     .post(sendMessageRest);
 router.route("/:conversationId/read").put(markConversationAsRead);
+router.route("/:conversationId/mini-date").get(handleMiniDate).post(handleMiniDate).patch(handleMiniDate);
 
 // WhatsApp-inspired message and conversation deletion endpoints
 router.route("/:conversationId/messages/:messageId/me").delete(deleteMessageForMe);
