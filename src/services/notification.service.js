@@ -65,11 +65,15 @@ export const createNotification = async ({ recipient, sender, type, data = {}, i
                         matchId: data.matchId || null,
                         conversationId: data.conversationId || null,
                         requestId: data.requestId || null,
+                        ...(data.miniDateId ? { miniDateId: data.miniDateId } : {}),
                     },
                     read: false,
                 });
             } catch (err) {
                 if (err.code === 11000) {
+                    if (data.miniDateId) {
+                        return await Notification.exists({ recipient, type, "data.miniDateId": data.miniDateId });
+                    }
                     notificationDoc = await Notification.findOne({
                         recipient,
                         sender,
