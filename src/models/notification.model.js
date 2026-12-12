@@ -15,7 +15,7 @@ const notificationSchema = new mongoose.Schema(
         },
         type: {
             type: String,
-            enum: ["like", "match", "message", "match_request", "match_accepted", "missed_call"],
+            enum: ["like", "match", "message", "match_request", "match_accepted", "missed_call", "mini_date_invite", "mini_date_reminder"],
             required: true,
         },
         data: {
@@ -32,6 +32,9 @@ const notificationSchema = new mongoose.Schema(
                 type: mongoose.Schema.Types.ObjectId,
                 ref: "Conversation",
                 default: null,
+            },
+            miniDateId: {
+                type: mongoose.Schema.Types.ObjectId,
             },
             requestId: {
                 type: mongoose.Schema.Types.ObjectId,
@@ -66,6 +69,11 @@ notificationSchema.index(
         unique: true,
         partialFilterExpression: { type: { $in: ["like", "match", "match_request", "match_accepted"] } },
     }
+);
+
+notificationSchema.index(
+    { recipient: 1, type: 1, "data.miniDateId": 1 },
+    { unique: true, partialFilterExpression: { type: { $in: ["mini_date_invite", "mini_date_reminder"] } } },
 );
 
 export const Notification = mongoose.model("Notification", notificationSchema);
