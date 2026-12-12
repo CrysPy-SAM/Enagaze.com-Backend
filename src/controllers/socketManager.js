@@ -14,6 +14,8 @@ import { toMessageDto, toPublicProfile } from "../serializers/profile.serializer
 import { checkUserEligibility } from "../services/eligibility.service.js";
 import { broadcastChatMessage, sendChatMessage } from "../services/chatSend.service.js";
 import { calculateUserUnreadCount } from "../services/chatUnread.service.js";
+import { claimMiniDate, getJoinableMiniDate, MiniDateError } from "../services/miniDate.service.js";
+import { createMiniDateLobby } from "../services/miniDateLobby.js";
 import {
     recordCallInitiated,
     recordCallAccepted,
@@ -47,6 +49,8 @@ let ioInstance = null;
 
 // In-memory active direct 1-on-1 call sessions
 const DIRECT_CALL_RING_MS = 35000;
+const MINI_DATE_DURATION_MS = 5 * 60_000;
+const MINI_DATE_SETUP_MS = 30_000;
 const activeDirectCalls = new Map(); // callId -> { callId, callerId, calleeId, status, callerSocketId, calleeSocketId, conversationId, createdAt, timeoutHandle }
 const userToDirectCall = new Map();  // userId -> callId
 
@@ -59,6 +63,7 @@ function finishDirectCall(io, call, {
 }) {
     if (activeDirectCalls.get(call.callId) !== call) return Promise.resolve();
     clearTimeout(call.timeoutHandle);
+    clearTimeout(call.miniDate?.timer);
     activeDirectCalls.delete(call.callId);
     for (const userId of [call.callerId, call.calleeId]) {
         if (userToDirectCall.get(userId) === call.callId) userToDirectCall.delete(userId);
@@ -69,10 +74,12 @@ function finishDirectCall(io, call, {
     const finalizer = (async () => {
         for (const userId of recipients) {
             io.to(`user:${userId}`).emit(event, { callId: call.callId, reason: eventReason });
-            sendCallCancelledPush({ calleeId: userId, callId: call.callId, reason: pushReason, expiresAt: call.expiresAt })
-                .catch((err) => console.error("[FCM] Call termination push error:", err));
+            if (!call.miniDate) {
+                sendCallCancelledPush({ calleeId: userId, callId: call.callId, reason: pushReason, expiresAt: call.expiresAt })
+                    .catch((err) => console.error("[FCM] Call termination push error:", err));
+            }
         }
-        if (!recipients.includes(call.calleeId) && call.status === "ringing") {
+        if (!call.miniDate && !recipients.includes(call.calleeId) && call.status === "ringing") {
             dismissCalleeRinging(io, call, pushReason);
         }
         await (call.acceptanceWrite || call.initiationWrite);
@@ -111,6 +118,7 @@ export async function drainDirectCalls(io, timeoutMs) {
 export const _resetInMemoryDirectCalls = () => {
     for (const call of activeDirectCalls.values()) {
         if (call.timeoutHandle) clearTimeout(call.timeoutHandle);
+        clearTimeout(call.miniDate?.timer);
     }
     activeDirectCalls.clear();
     userToDirectCall.clear();
@@ -241,10 +249,11 @@ export const broadcastPresenceUpdate = async (io, userId, isOnline, lastSeenAt =
 
 export const getIO = () => ioInstance;
 
-export const connectToSocket = (server, { isDraining = () => false } = {}) => {
+export const connectToSocket = (server, { isDraining = () => false, miniDateDurationMs = MINI_DATE_DURATION_MS } = {}) => {
     const io = new Server(server, {
         cors: corsOptions,
     });
+    const miniDateLobby = createMiniDateLobby();
 
     // Handshake middleware for JWT authentication
     io.use(async (socket, next) => {
@@ -1126,6 +1135,31 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
         // ==========================================
         // 3. 1-ON-1 DIRECT VIDEO CALLING (MUTUAL ACTIVE MATCHES ONLY)
         // ==========================================
+        socket.on("mini-date:join", async (data, ack) => {
+            if (typeof ack !== "function") return;
+            try {
+                const inviteId = data?.inviteId;
+                if (typeof inviteId !== "string") return ack({ success: false, message: "Invalid invite." });
+                if (isDraining() || userToDirectCall.has(socket.userId)) {
+                    return ack({ success: false, message: "Finish your current call before joining." });
+                }
+                if (!(await checkSocketRateLimit(`${socket.id}:mini-date:join`, 6, 10000))) {
+                    return ack({ success: false, message: "Please wait before trying again." });
+                }
+                const { partner } = await getJoinableMiniDate(inviteId, socket.userId);
+                if (!socketSessionIsCurrent()) return;
+                const result = miniDateLobby.join(inviteId, socket, partner);
+                if (!result) return ack({ success: false, message: "This date is open on another device." });
+                return ack({ success: true, ...result, serverTime: Date.now() });
+            } catch (error) {
+                return ack({ success: false, message: error instanceof MiniDateError ? error.message : "Could not join this date." });
+            }
+        });
+
+        socket.on("mini-date:leave", (data) => {
+            if (typeof data?.inviteId === "string") miniDateLobby.leave(socket, data.inviteId);
+        });
+
         socket.on("call:initiate", async (data, ack) => {
             if (!socket.userId) {
                 const err = { code: "AUTH_REQUIRED", message: "Authentication required to initiate calls" };
@@ -1141,7 +1175,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 return;
             }
 
-            const { targetUserId, conversationId } = data;
+            const { targetUserId, conversationId, miniDateId } = data;
             let calleeId = targetUserId;
 
             if (!calleeId && conversationId && isValidObjectId(conversationId)) {
@@ -1166,6 +1200,26 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             }
 
             try {
+                let miniDate = null;
+                if (miniDateId !== undefined) {
+                    if (typeof miniDateId !== "string") {
+                        return rejectCall(ack, "INVALID_PAYLOAD", "Invalid date invite.", false);
+                    }
+                    const existing = getLiveCall(userToDirectCall.get(socket.userId));
+                    if (existing?.callerSocketId === socket.id && existing.calleeId === calleeId &&
+                        existing.conversationId === conversationId && existing.miniDate?.id === miniDateId &&
+                        existing.initiationWrite) {
+                        await existing.initiationWrite;
+                        if (!getLiveCall(existing.callId)) return rejectCall(ack, "CALL_NOT_FOUND", "Call already ended.");
+                        if (typeof ack === "function") ack({ success: true, callId: existing.callId });
+                        return;
+                    }
+                    const { date, partner } = await getJoinableMiniDate(miniDateId, socket.userId);
+                    if (partner !== calleeId || String(date.conversation) !== conversationId) {
+                        return rejectCall(ack, "CALL_UNAUTHORIZED", "This date does not match this conversation.", false);
+                    }
+                    miniDate = { id: miniDateId, callType: date.callType, ready: new Set(), votes: new Set() };
+                }
                 // Authoritative caller eligibility check
                 const callerUser = await User.findById(socket.userId).select("name dob gender bio photos interests isProfileComplete");
                 const callerElig = checkUserEligibility(callerUser);
@@ -1202,13 +1256,16 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 // Determine whether callee is actually online and connected to be alerted
                 const calleeSockets = await io.in(`user:${calleeId}`).fetchSockets();
                 const receiverAlerted = calleeSockets.length > 0;
-                const callType = data?.callType === "audio" ? "audio" : "video";
+                const callType = miniDate?.callType || (data?.callType === "audio" ? "audio" : "video");
 
-                if (!socket.connected) return;
+                if (!socketSessionIsCurrent()) return;
 
                 if (isDraining()) return rejectCall(ack, "SERVER_RESTARTING", "Server is restarting");
                 const previous = activeDirectCalls.get(userToDirectCall.get(socket.userId));
-                if (previous?.callerSocketId === socket.id && previous.calleeId === calleeId) {
+                if (previous?.callerSocketId === socket.id && previous.calleeId === calleeId && previous.miniDate?.id === miniDateId) {
+                    if (!previous.initiationWrite) {
+                        return rejectCall(ack, "USER_BUSY", "The call is already starting.", false);
+                    }
                     await previous.initiationWrite;
                     if (!getLiveCall(previous.callId)) return rejectCall(ack, "CALL_NOT_FOUND", "Call already ended");
                     if (typeof ack === "function") ack({ success: true, callId: previous.callId });
@@ -1227,8 +1284,14 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     }
                 }
 
+                if (miniDate) {
+                    miniDate.targetSocketId = miniDateLobby.grant(miniDate.id, socket, calleeId);
+                    if (previous || !miniDate.targetSocketId) {
+                        return rejectCall(ack, "CALL_UNAUTHORIZED", "Both matches must join before starting the date.", false);
+                    }
+                }
                 if (previous) {
-                    if (previous.callerSocketId !== socket.id) {
+                    if (previous.callerSocketId !== socket.id || previous.miniDate) {
                         if (typeof ack === "function") ack({ success: false, code: "USER_BUSY", message: "You already have an active call." });
                         return;
                     }
@@ -1261,12 +1324,29 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     createdAt,
                     expiresAt,
                     timeoutHandle,
+                    miniDate,
                 };
 
                 activeDirectCalls.set(callId, callSession);
                 userToDirectCall.set(socket.userId, callId);
                 userToDirectCall.set(calleeId, callId);
                 socket.join(`direct-call:${callId}`);
+
+                if (miniDate) {
+                    miniDateLobby.consume(miniDate.id);
+                    let claimed;
+                    try {
+                        claimed = await claimMiniDate(miniDate.id);
+                    } catch (error) {
+                        finishDirectCall(io, callSession, { reason: "cancelled" });
+                        throw error;
+                    }
+                    if (!claimed.modifiedCount || !isRinging(callSession) || !io.sockets.sockets.get(miniDate.targetSocketId)?.connected) {
+                        finishDirectCall(io, callSession, { reason: "cancelled" });
+                        return rejectCall(ack, "CALL_NOT_FOUND", "This date is no longer available.", false);
+                    }
+                    io.to(`user:${socket.userId}`).to(`user:${calleeId}`).emit("mini-date:updated", { conversationId });
+                }
 
                 callSession.initiationWrite = recordCallInitiated({
                     callId,
@@ -1282,17 +1362,18 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 }
 
                 // Notify target recipient of incoming direct call
-                io.to(`user:${calleeId}`).emit("call:incoming", {
+                io.to(miniDate?.targetSocketId || `user:${calleeId}`).emit("call:incoming", {
                     callId,
                     caller: toPublicProfile(callerUser),
                     conversationId: conversationId || null,
                     callType,
                     expiresAt,
                     serverTime: Date.now(),
+                    ...(miniDate ? { miniDateId: miniDate.id } : {}),
                 });
 
                 // Dispatch native FCM high-priority push so Android rings in background or swiped-away
-                sendIncomingCallPush({
+                if (!miniDate) sendIncomingCallPush({
                     calleeId,
                     caller: toPublicProfile(callerUser),
                     callId,
@@ -1306,6 +1387,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                     ack({ success: true, callId });
                 }
             } catch (e) {
+                if (e instanceof MiniDateError) return rejectCall(ack, "CALL_NOT_FOUND", e.message, false);
                 console.error("Socket call:initiate error:", e);
                 const err = { message: "Failed to initiate call" };
                 socket.emit("call:error", err);
@@ -1335,7 +1417,8 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
         socket.on("call:check-ringing", (data, ack) => {
             const callId = data?.callId;
             const call = activeDirectCalls.get(callId);
-            if (isDraining() || !isRinging(call) || socket.userId !== call.calleeId) {
+            if (isDraining() || !isRinging(call) || socket.userId !== call.calleeId ||
+                (call.miniDate && call.miniDate.targetSocketId !== socket.id)) {
                 return rejectCall(ack, "CALL_NOT_FOUND", "Call is no longer ringing", false);
             }
             if (typeof ack === "function") ack({ success: true, callId, expiresAt: call.expiresAt, serverTime: Date.now() });
@@ -1347,6 +1430,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             const call = getLiveCall(callId);
             if (!call) return rejectCall(ack, "CALL_NOT_FOUND", "Call session not found or already ended", true, callId);
             if (socket.userId !== call.calleeId ||
+                (call.miniDate && call.miniDate.targetSocketId !== socket.id) ||
                 (call.status === "connected" && call.calleeSocketId !== socket.id)) {
                 return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to accept this call", true, callId);
             }
@@ -1357,7 +1441,14 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 call.status = "connected";
                 call.calleeSocketId = socket.id;
                 socket.join(`direct-call:${callId}`);
-                dismissCalleeRinging(io, call, "accepted", socket.id);
+                if (call.miniDate) {
+                    call.miniDate.timer = setTimeout(() => {
+                        finishDirectCall(io, call, { reason: "ended_by_partner", eventReason: "mini_date_setup_timeout" });
+                    }, MINI_DATE_SETUP_MS);
+                    call.miniDate.timer.unref();
+                } else {
+                    dismissCalleeRinging(io, call, "accepted", socket.id);
+                }
                 call.acceptanceWrite = call.initiationWrite.then(() => recordCallAccepted({ callId }));
             }
 
@@ -1369,6 +1460,38 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
                 io.to(call.callerSocketId).emit("call:accepted", { callId, calleeId: socket.userId });
             }
             if (typeof ack === "function") ack({ success: true, callId });
+        });
+
+        socket.on("mini-date:media-ready", (data) => {
+            const call = getLiveCall(data?.callId);
+            if (call?.status !== "connected" || !call.miniDate || !isCallOwner(call)) return;
+            const date = call.miniDate;
+            date.ready.add(socket.id);
+            if (date.ready.size !== 2 || date.endsAt) return;
+            clearTimeout(date.timer);
+            date.endsAt = Date.now() + miniDateDurationMs;
+            const room = `direct-call:${call.callId}`;
+            io.to(room).emit("mini-date:clock", { callId: call.callId, endsAt: date.endsAt, serverTime: Date.now() });
+            date.timer = setTimeout(() => {
+                if (activeDirectCalls.get(call.callId) !== call) return;
+                if (date.votes.size === 2) {
+                    date.extended = true;
+                    io.to(room).emit("mini-date:extended", { callId: call.callId });
+                } else {
+                    finishDirectCall(io, call, { reason: "ended_by_partner", eventReason: "mini_date_complete" });
+                }
+            }, miniDateDurationMs);
+            date.timer.unref();
+        });
+
+        socket.on("mini-date:continue", (data, ack) => {
+            const call = getLiveCall(data?.callId);
+            const date = call?.miniDate;
+            if (!date?.endsAt || date.extended || !isCallOwner(call) || Date.now() >= date.endsAt) {
+                return rejectCall(ack, "CALL_NOT_FOUND", "This date has already ended.", false);
+            }
+            date.votes.add(socket.id);
+            if (typeof ack === "function") ack({ success: true });
         });
 
         socket.on("call:join", (data, ack) => {
@@ -1441,7 +1564,7 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
             if (!isRinging(call)) {
                 return rejectCall(ack, "CALL_NOT_FOUND", "Ringing call session not found", false);
             }
-            if (socket.userId !== call.calleeId) {
+            if (socket.userId !== call.calleeId || (call.miniDate && call.miniDate.targetSocketId !== socket.id)) {
                 return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized to decline this call", false);
             }
 
@@ -1453,12 +1576,13 @@ export const connectToSocket = (server, { isDraining = () => false } = {}) => {
 
         socket.on("disconnect", async () => {
             clearTimeout(expiryTimer);
+            miniDateLobby.leave(socket);
             // Clean up rate limits on socket disconnect
             clearSocketRateLimits(socket.id);
 
             // Release signaling ownership before waiting for presence I/O.
             const call = activeDirectCalls.get(userToDirectCall.get(socket.userId));
-            if (call && isCallOwner(call)) {
+            if (call && (isCallOwner(call) || call.miniDate?.targetSocketId === socket.id)) {
                 finishDirectCall(io, call, { reason: "partner_disconnected", endedByUserId: socket.userId });
             }
 
