@@ -1,3 +1,4 @@
+import { retryWrite } from "../utils/retry.js";
 import mongoose from "mongoose";
 import { Block } from "../models/block.model.js";
 import { Report, REPORT_CATEGORIES, REPORT_CONTEXTS } from "../models/report.model.js";
@@ -65,33 +66,27 @@ export async function blockUser(blockerId, blockedId, reason = "") {
         { upsert: true, new: true, setDefaultsOnInsert: true }
     );
 
-    terminateDirectCallBetweenUsers(blockerId, blockedId);
-
-    // 2. Break any active mutual match between the two users
-    const userPair = Match.getCanonicalPair(blockerId, blockedId);
-    const existingMatch = await Match.findOne({ userPair });
-
-    if (existingMatch && existingMatch.status !== "unmatched") {
-        existingMatch.status = "unmatched";
-        existingMatch.unmatchedBy = blockerId;
-        existingMatch.unmatchedAt = new Date();
-        await existingMatch.save();
-    }
-
-    // 3. Terminate any active random video call between them immediately with neutral reason
     const io = getIO();
-    if (io) {
-        endActiveCallBetweenUsers(blockerId, blockedId, io);
-
-        // Notify socket rooms neutrally to remove match from live UI without disclosing block details
-        if (existingMatch) {
-            io.to(`user:${blockedStr}`).emit("match:unmatched", {
-                matchId: existingMatch._id,
-            });
-            io.to(`user:${blockerStr}`).emit("match:unmatched", {
-                matchId: existingMatch._id,
-            });
-        }
+    const userPair = Match.getCanonicalPair(blockerId, blockedId);
+    const cleanup = await Promise.allSettled([
+        retryWrite(() => terminateDirectCallBetweenUsers(blockerId, blockedId)),
+        retryWrite(() => io && endActiveCallBetweenUsers(blockerId, blockedId, io)),
+        retryWrite(async () => {
+            const match = await Match.findOne({ userPair });
+            if (!match) return;
+            if (match.status !== "unmatched") {
+                match.status = "unmatched";
+                match.unmatchedBy = blockerId;
+                match.unmatchedAt = new Date();
+                await match.save();
+            }
+            for (const id of [blockedStr, blockerStr]) {
+                io?.to(`user:${id}`).emit("match:unmatched", { matchId: match._id });
+            }
+        }),
+    ]);
+    if (cleanup.some(result => result.status === "rejected")) {
+        throw new Error("Block saved. Please retry to complete cleanup.");
     }
 
     return {
@@ -262,7 +257,7 @@ export async function unmatch(actingUserId, matchId) {
 
     // Idempotent: if already unmatched, return success
     if (match.status === "unmatched") {
-        terminateDirectCallBetweenUsers(actingUserId, partner);
+        await terminateDirectCallBetweenUsers(actingUserId, partner);
         return {
             success: true,
             message: "Match is already unmatched",
@@ -275,7 +270,7 @@ export async function unmatch(actingUserId, matchId) {
     match.unmatchedBy = actingUserId;
     match.unmatchedAt = new Date();
     await match.save();
-    terminateDirectCallBetweenUsers(actingUserId, partner);
+    await terminateDirectCallBetweenUsers(actingUserId, partner);
 
     // Notify other participant neutrally to update their matches list
     const io = getIO();
