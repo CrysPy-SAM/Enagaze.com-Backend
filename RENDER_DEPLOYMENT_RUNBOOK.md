@@ -80,15 +80,37 @@ To prevent any disruption to live users:
 
 ---
 
-### 2.3 Direct-call replica limit
+### 2.3 Direct calls across replicas
 
-Run exactly one API/Socket.IO replica while direct calling is enabled. The
-active session, participant socket ownership and ringing timer live in the API
-process. The Redis adapter forwards packets and MongoDB stores call history.
-Neither restores sessions on restart or shares direct-call ownership across API
-processes. Expect active calls to end during a restart. Keep the API replica
-count at one until shared session state and a two-replica call test are in place.
-The optional BullMQ worker is a separate process and does not host calls.
+Keep one API replica when the Socket.IO Redis adapter is disabled. For multiple
+replicas, enable REDIS_ENABLED and SOCKET_IO_REDIS_ADAPTER_ENABLED everywhere,
+with the same REDIS_URL and SOCKET_IO_REDIS_ADAPTER_KEY for every replica in
+one deployment. Give each environment a separate adapter key. Configure the
+existing Redis presence, rate limiting and random matchmaking options for
+their respective features. Polling transports require load balancer affinity.
+
+Deploy the new API to all replicas before scaling out. One coordinator holds a
+15-second Redis lease and renews it every five seconds. It owns the live calls,
+busy state, timers and mini-date lobby. Other API replicas forward authenticated
+commands via the adapter. If Redis or coordination is unavailable, call setup
+can fail. A coordinator restart interrupts live calls and a replacement may
+need to wait for the lease to expire. There is no live call recovery after a
+coordinator crash. Drain calls before rolling the coordinator.
+
+For deployments with automatic index creation disabled, add these two
+indexes in the target application database through the normal migration
+process. These are separate from the Phase 2D.1 migration.
+
+```js
+db.conversations.createIndex({ participants: 1, lastMessageAt: -1, _id: -1 })
+db.blocks.createIndex({ blocked: 1, blocker: 1 })
+```
+
+Against an isolated local Redis instance, set
+RUN_REDIS_INTEGRATION_TESTS=1 and TEST_REDIS_URL and run
+`node --test tests/direct.cluster.test.js` from backend. This covers two
+Socket.IO servers using real Redis and fixture user, match and history data.
+Also smoke-test production-like proxy affinity and WebRTC media on staging.
 
 For direct-call updates, deploy the compatible API before distributing the Android build. Keep existing authenticated call commands available during mixed-version rollout. Modern notifications use the server deadline and an authenticated ringing check. Legacy timestamp-only pushes take the older acceptance path with a local time bound. Let outstanding ringing notifications age out before intentionally rolling the API back. See [the architecture document](CORE_SYSTEM_ARCHITECTURE.md) for the ICE recovery and deadline policies.
 
