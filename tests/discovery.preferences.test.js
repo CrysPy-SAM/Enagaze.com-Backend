@@ -417,33 +417,14 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
             assert.strictEqual(res.body.code, "PROFILE_INCOMPLETE");
         });
 
-        it("server-side discovery query strictly excludes self, swiped, matched, and blocked IDs", async () => {
+        it("server-side discovery query strictly excludes self, swiped, matched, and blocked IDs", async t => {
             let capturedQuery = null;
-            User.countDocuments = (q) => {
-                capturedQuery = q;
-                return Promise.resolve(0);
-            };
-            User.find = (q) => {
-                capturedQuery = q;
-                return {
-                    select: () => ({
-                        sort: () => ({
-                            limit: () => ({
-                                skip: () => Promise.resolve([]),
-                                then: (resolve) => resolve([]),
-                            }),
-                        }),
-                    }),
-                };
-            };
-
-            const swipedTargetId = new mongoose.Types.ObjectId("65cb99999999999999999999");
-            const matchedTargetId = new mongoose.Types.ObjectId("65cb88888888888888888888");
-            const blockedTargetId = new mongoose.Types.ObjectId("65cb77777777777777777777");
-
-            inMemorySwipes = [{ toUser: swipedTargetId }];
-            inMemoryMatches = [{ users: [userAId, matchedTargetId] }];
-            inMemoryBlocked = [blockedTargetId];
+            let joins;
+            t.mock.method(User, "aggregate", async pipeline => {
+                capturedQuery = pipeline[0].$match;
+                joins = pipeline.filter(stage => stage.$lookup).map(stage => stage.$lookup);
+                return [{ rows: [], totals: [] }];
+            });
 
             await request(app)
                 .get("/api/v1/discovery")
@@ -454,32 +435,17 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
             assert.deepEqual(capturedQuery.$or[0], { status: { $nin: ["banned", "suspended"] } });
             assert.equal(capturedQuery.$or[1].status, "suspended");
             assert.ok(capturedQuery.$or[1].suspensionExpiresAt.$lte instanceof Date);
-            const excluded = capturedQuery._id.$nin.map((id) => id.toString());
-            assert.ok(excluded.includes(userAId.toString()), "Self must be excluded");
-            assert.ok(excluded.includes(swipedTargetId.toString()), "Swiped user must be excluded");
-            assert.ok(excluded.includes(matchedTargetId.toString()), "Matched user must be excluded");
-            assert.ok(excluded.includes(blockedTargetId.toString()), "Blocked user must be excluded");
+            assert.equal(String(capturedQuery._id.$ne), String(userAId));
+            assert.deepEqual(joins.map(j => j.foreignField), ["blocked", "blocker", "toUser", "users"]);
+            for (const join of joins) assert.equal(String(Object.values(join.pipeline[0].$match)[0]), String(userAId));
         });
 
-        it("enforces mutual gender preference compatibility in the database query", async () => {
+        it("enforces mutual gender preference compatibility in the database query", async t => {
             let capturedQuery = null;
-            User.countDocuments = (q) => {
-                capturedQuery = q;
-                return Promise.resolve(0);
-            };
-            User.find = (q) => {
-                capturedQuery = q;
-                return {
-                    select: () => ({
-                        sort: () => ({
-                            limit: () => ({
-                                skip: () => Promise.resolve([]),
-                                then: (resolve) => resolve([]),
-                            }),
-                        }),
-                    }),
-                };
-            };
+            t.mock.method(User, "aggregate", async pipeline => {
+                capturedQuery = pipeline[0].$match;
+                return [{ rows: [], totals: [] }];
+            });
 
             // User A is female and interested in male
             await request(app)
@@ -504,7 +470,7 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
     });
 
     describe("5. Discovery Stable Cursor Pagination", () => {
-        it("returns nextCursor, cursor, and hasMore metadata in discovery response", async () => {
+        it("does not advertise a next cursor when the final page is exactly full", async t => {
             const candidate1 = {
                 _id: new mongoose.Types.ObjectId("65cbaa000000000000000003"),
                 name: "Candidate 1",
@@ -528,17 +494,7 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
                 createdAt: new Date("2026-01-02"),
             };
 
-            User.countDocuments = () => Promise.resolve(2);
-            User.find = () => ({
-                select: () => ({
-                    sort: () => ({
-                        limit: () => ({
-                            skip: () => Promise.resolve([candidate1, candidate2]),
-                            then: (resolve) => resolve([candidate1, candidate2]),
-                        }),
-                    }),
-                }),
-            });
+            t.mock.method(User, "aggregate", async () => [{ rows: [candidate1, candidate2], totals: [{ count: 2 }] }]);
 
             const res = await request(app)
                 .get("/api/v1/discovery?limit=2")
@@ -548,36 +504,35 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
             assert.strictEqual(res.body.success, true);
             assert.strictEqual(res.body.profiles.length, 2);
             assert.strictEqual(res.body.limit, 2);
-            assert.strictEqual(res.body.nextCursor, candidate2._id.toString());
-            assert.strictEqual(res.body.hasMore, true);
+            assert.strictEqual(res.body.nextCursor, null);
+            assert.strictEqual(res.body.hasMore, false);
         });
 
         it("applies cursor filter strictly with _id: { $lt: cursor } and prevents page drift", async () => {
             let capturedQuery = null;
             const cursorId = "65cbaa000000000000000002";
 
-            User.countDocuments = (q) => {
-                capturedQuery = q;
-                return Promise.resolve(1);
+            const original = User.aggregate;
+            User.aggregate = async pipeline => {
+                capturedQuery = pipeline[0].$match;
+                assert.equal(pipeline.filter(stage => stage.$lookup).length, 4);
+                assert.equal(pipeline.at(-1).$limit, 11);
+                return Array.from({ length: 11 }, () => ({ _id: new mongoose.Types.ObjectId() }));
             };
-            User.find = (q) => {
-                capturedQuery = q;
-                return {
-                    select: () => ({
-                        sort: () => ({
-                            limit: () => Promise.resolve([]),
-                        }),
-                    }),
-                };
-            };
+            try {
+                const res = await request(app)
+                    .get(`/api/v1/discovery?cursor=${cursorId}&limit=10`)
+                    .set("Authorization", `Bearer ${tokenA}`);
 
-            const res = await request(app)
-                .get(`/api/v1/discovery?cursor=${cursorId}&limit=10`)
-                .set("Authorization", `Bearer ${tokenA}`);
-
-            assert.strictEqual(res.status, 200);
-            assert.ok(capturedQuery);
-            assert.strictEqual(capturedQuery._id.$lt.toString(), cursorId);
+                assert.strictEqual(res.status, 200);
+                assert.ok(capturedQuery);
+                assert.strictEqual(capturedQuery._id.$lt.toString(), cursorId);
+                assert.equal(res.body.profiles.length, 10);
+                assert.equal(res.body.nextCursor, res.body.profiles[9]._id);
+                assert.equal(res.body.hasMore, true);
+            } finally {
+                User.aggregate = original;
+            }
         });
 
         it("rejects malformed cursor format with 400 Bad Request", async () => {
@@ -590,21 +545,12 @@ describe("Prompt 12: Persistent Discovery Preferences & Stable Pagination Suite"
             assert.match(res.body.message, /invalid cursor/i);
         });
 
-        it("maintains backward compatibility: page & skip pagination supported when cursor is omitted", async () => {
+        it("maintains backward compatibility: page & skip pagination supported when cursor is omitted", async t => {
             let skipCalledWith = null;
 
-            User.countDocuments = () => Promise.resolve(20);
-            User.find = () => ({
-                select: () => ({
-                    sort: () => ({
-                        limit: () => ({
-                            skip: (n) => {
-                                skipCalledWith = n;
-                                return Promise.resolve([]);
-                            },
-                        }),
-                    }),
-                }),
+            t.mock.method(User, "aggregate", async pipeline => {
+                skipCalledWith = pipeline.at(-1).$facet.rows[0].$skip;
+                return [{ rows: [], totals: [{ count: 20 }] }];
             });
 
             const res = await request(app)
