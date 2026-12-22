@@ -1,3 +1,4 @@
+import { retryWrite } from "../utils/retry.js";
 import mongoose from "mongoose";
 import { Match } from "../models/match.model.js";
 import { getIO } from "./socketManager.js";
@@ -28,15 +29,19 @@ const generateToken = (user) => {
 const logout = async (req, res) => {
     try {
         const { digest, expiresAt } = req.auth;
+        const logoutAt = new Date();
         await User.updateOne({ _id: req.user._id }, { $pull: { revokedAuthTokens: { expiresAt: { $lte: new Date() } } } });
         await User.updateOne({ _id: req.user._id }, { $addToSet: { revokedAuthTokens: { digest, expiresAt } } });
         getIO()?.in(`auth-session:${digest}`).disconnectSockets(true);
 
         const token = req.body?.deviceToken;
         if (typeof token === "string" && token.length > 0 && token.length <= 4096) {
-            await DeviceToken.deactivateToken(token, req.user._id).catch(() => {
+            try {
+                await retryWrite(() => DeviceToken.deactivateToken(token, req.user._id, logoutAt));
+            } catch {
                 console.warn("Could not deactivate push registration during logout.");
-            });
+                return res.status(200).json({ pushCleanupPending: true });
+            }
         }
         return res.status(httpStatus.NO_CONTENT).end();
     } catch {
