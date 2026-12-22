@@ -83,7 +83,7 @@ For example, join with `{ conversationId }` and send with `{ conversationId, con
 
 **Health checks.** Use `GET /health` for process liveness and `GET /readyz` or `GET /api/v1/health` for readiness. Readiness considers MongoDB, required Redis services and shutdown state. It returns 503 when unavailable. Queue status can be reported separately from the readiness decision.
 
-**Scaling.** The Redis adapter distributes socket messages. Direct and random call managers also keep process-local maps. Exercise cross-instance acceptance, signaling, disconnect and restart behavior before relying on multiple replicas.
+**Scaling.** Direct calls use a Redis lease and Socket.IO adapter routing across replicas. Use a single API process without the adapter. Random matchmaking and presence have separate Redis flags. See the [deployment runbook](RENDER_DEPLOYMENT_RUNBOOK.md).
 
 ## Verification and maintenance
 
