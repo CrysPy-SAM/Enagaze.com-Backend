@@ -1,7 +1,7 @@
 const WAIT_MS = 90_000;
 const GRANT_MS = 45_000;
 
-// A lobby is scoped to the same Socket.IO process that owns direct call sessions.
+// The direct-call coordinator owns this lobby for all connected replicas.
 export function createMiniDateLobby() {
     const entries = new Map();
     const remove = (id, entry) => {
