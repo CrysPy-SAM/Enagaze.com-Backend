@@ -68,10 +68,11 @@ deviceTokenSchema.statics.registerToken = async function ({ userId, token, platf
 /**
  * Deactivates a token (e.g. on logout or FCM 410 Unregistered error).
  */
-deviceTokenSchema.statics.deactivateToken = async function (token, userId) {
+deviceTokenSchema.statics.deactivateToken = async function (token, userId, registeredBefore) {
     if (!token) return null;
     return this.findOneAndUpdate(
-        { token: token.trim(), ...(userId ? { userId } : {}) },
+        { token: token.trim(), ...(userId ? { userId } : {}),
+            ...(registeredBefore ? { lastUsedAt: { $lte: registeredBefore } } : {}) },
         { $set: { isActive: false } },
         { new: true }
     );
