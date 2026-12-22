@@ -9,7 +9,7 @@ import { toPublicProfile, toSenderProfile, toMessageDto } from "../serializers/p
 import { getPresenceForViewer } from "../services/presence.service.js";
 import { checkUserEligibility } from "../services/eligibility.service.js";
 import { broadcastChatMessage, sendChatMessage } from "../services/chatSend.service.js";
-import { calculateUserUnreadCount, isChatDbReady } from "../services/chatUnread.service.js";
+import { calculateUserUnreadCount, isChatDbReady, visibleChatParticipant, unreadByConversation } from "../services/chatUnread.service.js";
 import { safeLean } from "../utils/queryHelper.js";
 import { sendChatMessagePush } from "../services/fcm.service.js";
 
@@ -32,7 +32,7 @@ const getConversations = async (req, res) => {
         // Run block list and mutual active matches lookups concurrently
         const [blockedUserIds, userMatches] = await Promise.all([
             Block.getBlockedUserIds(userObjId),
-            safeLean(Match.find({ users: userObjId, status: "active" }).select("_id users createdAt")),
+            req.query?.beforeId ? [] : safeLean(Match.find({ users: userObjId, status: "active" }).select("_id users createdAt")),
         ]);
         const blockedSet = new Set(blockedUserIds.map((id) => id.toString()));
 
@@ -50,33 +50,46 @@ const getConversations = async (req, res) => {
                     lastMessageAt: m.createdAt || new Date(),
                 }));
                 try {
-                    await Conversation.insertMany(newConvs, { ordered: false });
+                    await Conversation.insertMany(newConvs, { ordered: false, throwOnValidationError: true });
                 } catch (insertErr) {
-                    // Ignore duplicate key race conditions
+                    const errors = insertErr.writeErrors;
+                    const duplicatesOnly = errors?.length
+                        ? errors.every(e => e.code === 11000)
+                        : insertErr.code === 11000;
+                    if (!duplicatesOnly || insertErr.writeConcernErrors?.length || insertErr.mongoose?.validationErrors?.length ||
+                        insertErr.result?.getWriteConcernError?.()) throw insertErr;
                 }
             }
         }
 
-        const conversations = await safeLean(
-            Conversation.find({
-                participants: userObjId,
-                hiddenFor: { $ne: userObjId },
-            })
-                .sort({ lastMessageAt: -1 })
+        const limit = Math.min(100, Math.max(1, Number.parseInt(req.query?.limit, 10) || 50));
+        const filter = { participants: userObjId, hiddenFor: { $ne: userObjId } };
+        if (req.query?.beforeId) {
+            const at = new Date(req.query.beforeAt);
+            if (!mongoose.isObjectIdOrHexString(req.query.beforeId) || !Number.isFinite(+at)) {
+                return res.status(400).json({ success: false, message: "Invalid inbox cursor" });
+            }
+            filter.$or = [{ lastMessageAt: { $lt: at } }, { lastMessageAt: at, _id: { $lt: req.query.beforeId } }];
+        }
+        const inbox = Conversation.find(filter)
+                .sort({ lastMessageAt: -1, _id: -1 })
                 .populate({
                     path: "match",
                     select: "status",
                 })
                 .populate({
                     path: "participants",
-                    select: "name photos dob gender bio interests isProfileComplete lastSeenAt privacySettings",
+                    select: "name photos dob gender bio interests isProfileComplete lastSeenAt privacySettings status suspensionExpiresAt",
                 })
                 .populate({
                     path: "lastMessage",
                     select: "content sender createdAt readBy deletedFor isDeletedForEveryone deletedAt",
                     populate: { path: "sender", select: "name photos" },
-                })
-        );
+                });
+        const rows = await safeLean(inbox.limit ? inbox.limit(limit + 1) : inbox);
+        const conversations = rows.slice(0, limit);
+        const last = conversations.at(-1);
+        const next = rows.length > limit ? { beforeId: last._id, beforeAt: last.lastMessageAt } : null;
 
         // Filter active, unblocked conversations
         const activeConvs = conversations.filter((conv) => {
@@ -87,42 +100,13 @@ const getConversations = async (req, res) => {
             const otherParticipant = conv.participants.find(
                 (p) => p && (p._id || p).toString() !== userObjId.toString()
             );
-            if (!otherParticipant) return false;
-            if (otherParticipant.status === "deleted" || otherParticipant.status === "suspended") return false;
+            if (!visibleChatParticipant(otherParticipant)) return false;
             const otherId = (otherParticipant._id || otherParticipant).toString();
             if (blockedSet.has(otherId)) return false;
             return true;
         });
 
-        // Batch-calculate unread message counts across all active conversations
-        const allUserIds = [userObjId, userObjId.toString()];
-        let unreadMap = new Map();
-        if (activeConvs.length > 0) {
-            const counts = await Promise.all(
-                activeConvs.map(async (conv) => {
-                    const cId = conv._id;
-                    const cIdStr = cId.toString();
-                    const clearedEntry = Array.isArray(conv.clearedAt)
-                        ? conv.clearedAt.find((c) => (c.user?._id || c.user)?.toString() === userObjId.toString())
-                        : null;
-                    const clearedAt = clearedEntry?.at ? new Date(clearedEntry.at) : null;
-                    const query = {
-                        conversation: cId,
-                        sender: { $ne: userObjId, $nin: allUserIds },
-                        readBy: { $ne: userObjId, $nin: allUserIds },
-                        deletedFor: { $ne: userObjId, $nin: allUserIds },
-                        isDeletedForEveryone: { $ne: true },
-                    };
-                    if (clearedAt) {
-                        query.createdAt = { $gt: clearedAt };
-                    }
-                    return Message.countDocuments(query);
-                })
-            );
-            activeConvs.forEach((conv, idx) => {
-                unreadMap.set(conv._id.toString(), counts[idx] || 0);
-            });
-        }
+        const unreadMap = await unreadByConversation(activeConvs, userObjId);
 
         // Format other participant and map pre-aggregated unread counts
         const formatted = await Promise.all(
@@ -165,7 +149,7 @@ const getConversations = async (req, res) => {
 
         return res.status(httpStatus.OK).json({
             success: true,
-            conversations: formatted,
+            conversations: formatted, next,
         });
     } catch (e) {
         console.error("Get conversations error:", e);
@@ -198,7 +182,7 @@ const getUnreadMessageCount = async (req, res) => {
         });
     } catch (e) {
         console.error('Get unread message count error:', e);
-        return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
+        return res.status(httpStatus.SERVICE_UNAVAILABLE).json({
             success: false,
             message: 'Failed to calculate unread message count',
         });
