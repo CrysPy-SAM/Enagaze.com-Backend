@@ -6,95 +6,77 @@ import { safeLean } from "../utils/queryHelper.js";
 
 export const isChatDbReady = () => Boolean(mongoose.connection?.readyState === 1 || (Conversation.find && Conversation.find !== mongoose.Model.find));
 
-export const calculateUserUnreadCount = async (userId) => {
-    if (!userId || !isChatDbReady()) {
-        return { totalUnreadCount: 0, unreadConversationsCount: 0, conversationsUnread: {} };
-    }
+export function visibleChatParticipant(user, now = Date.now()) {
+    if (!user || user.status === "deleted" || user.status === "banned") return false;
+    return user.status !== "suspended" ||
+        Boolean(user.suspensionExpiresAt && new Date(user.suspensionExpiresAt).getTime() <= now);
+}
 
-    try {
-        const userObjId = mongoose.Types.ObjectId.isValid(userId)
-            ? new mongoose.Types.ObjectId(userId.toString())
-            : userId;
-
-        const [blockedUserIds, conversations] = await Promise.all([
-            Block.getBlockedUserIds(userObjId),
-            safeLean(
-                Conversation.find({
-                    participants: userObjId,
-                    hiddenFor: { $ne: userObjId },
-                })
-                    .select("_id match participants clearedAt")
-                    .populate([
-                        { path: "match", select: "status" },
-                        { path: "participants", select: "_id status" },
-                    ])
-            ),
-        ]);
-        const blockedSet = new Set(blockedUserIds.map((id) => id.toString()));
-
-        const activeConvs = conversations.filter((conv) => {
-            if (!conv.match || conv.match.status !== "active") return false;
-            const otherParticipant = (conv.participants || []).find(
-                (p) => p && (p._id || p).toString() !== userObjId.toString()
-            );
-            if (!otherParticipant) return false;
-            if (otherParticipant.status === "deleted" || otherParticipant.status === "suspended") return false;
-            const otherId = (otherParticipant._id || otherParticipant).toString();
-            if (blockedSet.has(otherId)) return false;
-            return true;
-        });
-
-        const activeConvIds = activeConvs.map((c) =>
-            mongoose.Types.ObjectId.isValid(c._id) ? new mongoose.Types.ObjectId(c._id.toString()) : c._id
-        );
-
-        if (activeConvIds.length === 0) {
-            return { totalUnreadCount: 0, unreadConversationsCount: 0, conversationsUnread: {} };
-        }
-
-        let conversationsUnread = {};
-        let totalUnreadCount = 0;
-        const allUserIds = [userObjId, userObjId.toString()];
-
-        const counts = await Promise.all(
-            activeConvs.map(async (conv) => {
-                const cId = conv._id;
-                const cIdStr = cId.toString();
-                const clearedEntry = Array.isArray(conv.clearedAt)
-                    ? conv.clearedAt.find((c) => (c.user?._id || c.user)?.toString() === userObjId.toString())
-                    : null;
-                const clearedAt = clearedEntry?.at ? new Date(clearedEntry.at) : null;
-                const query = {
-                        conversation: cId,
-                        sender: { $ne: userObjId, $nin: allUserIds },
-                        readBy: { $ne: userObjId, $nin: allUserIds },
-                        deletedFor: { $ne: userObjId, $nin: allUserIds },
-                        isDeletedForEveryone: { $ne: true },
-                    };
-                if (clearedAt) {
-                    query.createdAt = { $gt: clearedAt };
-                }
-                return Message.countDocuments(query);
-            })
-        );
-
-        activeConvs.forEach((conv, idx) => {
-            const count = counts[idx] || 0;
-            if (count > 0) {
-                conversationsUnread[conv._id.toString()] = count;
-                totalUnreadCount += count;
-            }
-        });
-
-        const unreadConversationsCount = Object.keys(conversationsUnread).length;
-
-        return {
-            totalUnreadCount,
-            unreadConversationsCount,
-            conversationsUnread,
+export async function unreadByConversation(conversations, user) {
+    const counts = new Map();
+    const ids = [user, String(user)];
+    // Bound query size even when the global badge spans many pages.
+    for (let i = 0; i < conversations.length; i += 250) {
+        const batch = conversations.slice(i, i + 250);
+        const match = {
+            conversation: { $in: batch.map(c => c._id) },
+            sender: { $ne: user, $nin: ids },
+            readBy: { $ne: user, $nin: ids },
+            deletedFor: { $ne: user, $nin: ids },
+            isDeletedForEveryone: { $ne: true },
         };
-    } catch (err) {
-        console.error("calculateUserUnreadCount error:", err);
-        return { totalUnreadCount: 0, unreadConversationsCount: 0, conversationsUnread: {} };
+        const cleared = [];
+        for (const conv of batch) {
+            const entry = conv.clearedAt?.find(c => String(c.user?._id || c.user) === String(user));
+            if (entry?.at) cleared.push({ conversation: conv._id, createdAt: { $lte: new Date(entry.at) } });
+        }
+        if (cleared.length) match.$nor = cleared;
+        const rows = await Message.aggregate([
+            { $match: match },
+            { $group: { _id: "$conversation", count: { $sum: 1 } } },
+        ]);
+        for (const row of rows) counts.set(String(row._id), row.count);
     }
+    return counts;
+}
+
+export const calculateUserUnreadCount = async (userId) => {
+    if (!userId || !isChatDbReady()) throw new Error("Unread counts unavailable");
+    const userObjId = mongoose.Types.ObjectId.isValid(userId)
+        ? new mongoose.Types.ObjectId(userId.toString())
+        : userId;
+
+    const [blockedUserIds, conversations] = await Promise.all([
+        Block.getBlockedUserIds(userObjId),
+        safeLean(
+            Conversation.find({
+                participants: userObjId,
+                hiddenFor: { $ne: userObjId },
+            })
+                .select("_id match participants clearedAt")
+                .populate([
+                    { path: "match", select: "status" },
+                    { path: "participants", select: "_id status suspensionExpiresAt" },
+                ])
+        ),
+    ]);
+    const blockedSet = new Set(blockedUserIds.map((id) => id.toString()));
+
+    const activeConvs = conversations.filter((conv) => {
+        if (!conv.match || conv.match.status !== "active") return false;
+        const otherParticipant = (conv.participants || []).find(
+            (p) => p && (p._id || p).toString() !== userObjId.toString()
+        );
+        if (!visibleChatParticipant(otherParticipant)) return false;
+        const otherId = (otherParticipant._id || otherParticipant).toString();
+        if (blockedSet.has(otherId)) return false;
+        return true;
+    });
+
+    const counts = await unreadByConversation(activeConvs, userObjId);
+    return {
+        totalUnreadCount: [...counts.values()].reduce((sum, n) => sum + n, 0),
+        unreadConversationsCount: counts.size,
+        conversationsUnread: Object.fromEntries(counts),
+    };
 };
