@@ -10,7 +10,7 @@ Engaze runs a React SPA on the web and packages the React build in Capacitor for
 flowchart LR
     Client["React browser / Capacitor WebView"]
     Mobile["Android native notification bridge"]
-    API["Express and Socket.IO · one API replica"]
+    API["Express and Socket.IO · API replicas"]
     Mongo[("MongoDB")]
     Redis[("Optional Redis")]
     Worker["Optional BullMQ worker"]
@@ -36,7 +36,7 @@ flowchart LR
 
 - REST routes handle account, profile, discovery, matching, chat history, calls, notifications and safety workflows. MongoDB stores their durable records. The API validates Google identity tokens for Google sign-in and issues the same application JWT used by other clients. Online logout revokes the current bearer and disconnects sockets authenticated with it. Other sessions stay active. Offline sign-out clears local state without a server acknowledgement.
 - Chat sends over REST and Socket.IO go through [the shared send service](src/services/chatSend.service.js). It validates participation, eligibility, match and block state, and uses the sender/conversation/clientTempId key for retries. Conditional summary writes prevent older sends from replacing newer previews. A retry can repair a partial write. Transport handlers retain their response formats and dispatch after required persistence. The [unread query service](src/services/chatUnread.service.js) supplies both transports.
-- Socket.IO carries authenticated room events, presence, matchmaking and SDP/ICE signaling. Redis can route events across API nodes and store state for selected features. Direct-call ownership, live state, and ringing timers are local to one API process. MongoDB stores call history. Direct calling requires **one API replica** until session state is shared and cross-replica behavior is validated. A restart interrupts local call sessions. Enabling the Redis adapter does not lift this limit.
+- Socket.IO carries authenticated room events, presence, matchmaking and SDP/ICE signaling. Redis can route events across API nodes and store state for selected features. With the Redis adapter enabled, a renewable Redis lease selects one coordinator for direct calls and mini-date timers across API replicas. Coordinator loss interrupts live calls. Without the adapter, use one API process. See the [deployment runbook](RENDER_DEPLOYMENT_RUNBOOK.md) for scaling and tests.
 - Direct call signaling uses the live session and bound participant sockets. A callee may connect to answer a ringing call from an Android notification. Android push delivery and authoritative socket call acceptance have separate lifecycles. The app uses Firebase for push and the native bridge for notification intents and device tokens. Blocking or unmatching closes the live direct call for that participant pair and releases its reservations.
 - A direct call rings for up to 35 seconds according to the API deadline. The API sends that deadline with the incoming socket event and limits FCM TTL to the time remaining after token lookup. Native alerts are scoped to a call ID. Native Dismiss silences that device and in-app Decline rejects the call on the server. Modern notification actions check the authenticated ringing state before starting media.
 
