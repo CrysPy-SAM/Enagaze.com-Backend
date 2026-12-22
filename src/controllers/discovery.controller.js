@@ -37,28 +37,6 @@ const getDiscoveryProfiles = async (req, res) => {
         const limit = Math.min(30, Math.max(1, parseInt(req.query.limit, 10) || 10));
         const cursor = req.query.cursor;
 
-        // 2. Fetch IDs of profiles the user has already swiped on, matched users, and blocked users
-        let swipeQuery = Swipe.find({ fromUser: currentUser._id }).select("toUser");
-        if (typeof swipeQuery.lean === "function") swipeQuery = swipeQuery.lean();
-
-        let matchQuery = Match.find({ users: currentUser._id }).select("users");
-        if (typeof matchQuery.lean === "function") matchQuery = matchQuery.lean();
-
-        const [swipedRecords, existingMatches, blockedIds] = await Promise.all([
-            swipeQuery,
-            matchQuery,
-            Block.getBlockedUserIds(currentUser._id),
-        ]);
-        const matchedUserIds = existingMatches.flatMap((m) =>
-            m.users.filter((u) => u && u.toString() !== currentUser._id.toString())
-        );
-        const excludedIds = [
-            currentUser._id,
-            ...swipedRecords.map((s) => s.toUser),
-            ...matchedUserIds,
-            ...blockedIds,
-        ];
-
         // 3. Candidate Age Boundaries based on UTC calendar dates
         // User must be at least 18 (or customized minAge) and at most 120 (or customized maxAge)
         const now = new Date();
@@ -93,19 +71,8 @@ const getDiscoveryProfiles = async (req, res) => {
             ],
         };
 
-        if (cursor) {
-            if (!mongoose.Types.ObjectId.isValid(cursor)) {
-                return res.status(httpStatus.BAD_REQUEST).json({
-                    success: false,
-                    message: "Invalid cursor format",
-                });
-            }
-            query._id = {
-                $nin: excludedIds,
-                $lt: new mongoose.Types.ObjectId(cursor),
-            };
-        } else {
-            query._id = { $nin: excludedIds };
+        if (cursor && (typeof cursor !== "string" || !mongoose.isObjectIdOrHexString(cursor))) {
+            return res.status(400).json({ success: false, message: "Invalid cursor format" });
         }
 
         // 5. Gender preference matching
@@ -127,36 +94,49 @@ const getDiscoveryProfiles = async (req, res) => {
             });
         }
 
-        // 6. Execute query with safe projection
-        let page = 1;
-        let findQuery = User.find(query)
-            .select("name dob gender bio photos interests isProfileComplete")
-            .sort({ _id: -1 })
-            .limit(limit);
-
-        if (!cursor) {
-            page = Math.max(1, parseInt(req.query.page, 10) || 1);
-            const skip = (page - 1) * limit;
-            findQuery = findQuery.skip(skip);
+        const viewer = new mongoose.Types.ObjectId(String(currentUser._id));
+        const cursorMode = Boolean(cursor) || req.query.pagination === "cursor";
+        let rows, total;
+        const page = cursorMode ? 1 : Math.max(1, parseInt(req.query.page, 10) || 1);
+        query._id = { $ne: viewer, ...(cursor ? { $lt: new mongoose.Types.ObjectId(cursor) } : {}) };
+        // Indexed anti-joins keep user history out of the API process. Stop at the first extra candidate.
+        const exclude = (model, foreignField, filter) => [
+            { $lookup: {
+                from: model.collection.name, localField: "_id", foreignField,
+                pipeline: [{ $match: filter }, { $limit: 1 }, { $project: { _id: 1 } }],
+                as: "excluded",
+            } },
+            { $match: { "excluded.0": { $exists: false } } },
+        ];
+        const pipeline = [
+            { $match: query }, { $sort: { _id: -1 } },
+            { $project: { name: 1, dob: 1, gender: 1, bio: 1, photos: 1, interests: 1, isProfileComplete: 1 } },
+            ...exclude(Block, "blocked", { blocker: viewer }),
+            ...exclude(Block, "blocker", { blocked: viewer }),
+            ...exclude(Swipe, "toUser", { fromUser: viewer }),
+            ...exclude(Match, "users", { users: viewer }),
+        ];
+        if (cursorMode) {
+            rows = await User.aggregate([...pipeline, { $limit: limit + 1 }]);
+        } else {
+            const [pageResult] = await User.aggregate([...pipeline, {
+                $facet: {
+                    rows: [{ $skip: (page - 1) * limit }, { $limit: limit + 1 }],
+                    totals: [{ $count: "count" }],
+                },
+            }]);
+            rows = pageResult.rows;
+            total = pageResult.totals[0]?.count ?? 0;
         }
-
-        if (typeof findQuery.lean === "function") {
-            findQuery = findQuery.lean();
-        }
-
-        const [total, profiles] = await Promise.all([
-            User.countDocuments(query),
-            findQuery,
-        ]);
-        const nextCursor = profiles.length === limit ? profiles[profiles.length - 1]._id : null;
-        const hasMore = Boolean(nextCursor);
+        const profiles = rows.slice(0, limit);
+        const hasMore = rows.length > limit;
+        const nextCursor = hasMore ? profiles.at(-1)._id : null;
 
         return res.status(httpStatus.OK).json({
             success: true,
             page,
             limit,
-            total,
-            totalPages: Math.ceil(total / limit) || 1,
+            ...(!cursorMode && { total, totalPages: Math.ceil(total / limit) || 1 }),
             cursor: cursor || null,
             nextCursor: nextCursor || null,
             hasMore,
