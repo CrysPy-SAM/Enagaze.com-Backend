@@ -1,3 +1,6 @@
+import { createDirectCallRouter } from "../services/directCallRouter.js";
+import { isSocketRedisAdapterEnabled } from "../config/redis.js";
+import { retryWrite } from "../utils/retry.js";
 import { Server } from "socket.io";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
@@ -46,6 +49,13 @@ import {
 } from "../services/fcm.service.js";
 
 let ioInstance = null;
+let routeDirect = null;
+
+async function closeCoordinatedCall(userId, partnerId, reason) {
+    const result = await routeDirect({ event: "terminate", userId: String(userId),
+        partnerId: partnerId && String(partnerId), reason });
+    if (!result.success) throw new Error("Call coordinator unavailable");
+}
 
 // In-memory active direct 1-on-1 call sessions
 const DIRECT_CALL_RING_MS = 35000;
@@ -53,6 +63,19 @@ const MINI_DATE_DURATION_MS = 5 * 60_000;
 const MINI_DATE_SETUP_MS = 30_000;
 const activeDirectCalls = new Map(); // callId -> { callId, callerId, calleeId, status, callerSocketId, calleeSocketId, conversationId, createdAt, timeoutHandle }
 const userToDirectCall = new Map();  // userId -> callId
+
+async function persistCall(write) {
+    try {
+        return await retryWrite(async () => {
+            const result = await write();
+            if (!result) throw new Error("Call history write unavailable");
+            return result;
+        });
+    } catch (error) {
+        console.error("Call history retry budget exhausted", error.message);
+        return null;
+    }
+}
 
 const pendingDirectCallFinalizers = new Set();
 
@@ -82,8 +105,10 @@ function finishDirectCall(io, call, {
         if (!call.miniDate && !recipients.includes(call.calleeId) && call.status === "ringing") {
             dismissCalleeRinging(io, call, pushReason);
         }
-        await (call.acceptanceWrite || call.initiationWrite);
-        await recordCallEnded({ callId: call.callId, endReason: reason, endedByUserId, io });
+        await call.acceptanceWrite;
+        if (await call.initiationWrite) {
+            await persistCall(() => recordCallEnded({ callId: call.callId, endReason: reason, endedByUserId, io }));
+        }
     })().catch((err) => console.error("Direct call finalization failed:", err));
     pendingDirectCallFinalizers.add(finalizer);
     finalizer.then(() => pendingDirectCallFinalizers.delete(finalizer));
@@ -133,6 +158,11 @@ export const _resetInMemoryDirectCalls = () => {
  * @returns {object|null} Terminated call object
  */
 export const terminateUserActiveDirectCalls = (userId, reason = "moderation_action") => {
+    if (routeDirect) return closeCoordinatedCall(userId, null, reason);
+    return endLocalUserCall(userId, reason);
+};
+
+function endLocalUserCall(userId, reason) {
     if (!userId) return null;
     const userIdStr = userId.toString();
     const callId = userToDirectCall.get(userIdStr);
@@ -146,11 +176,16 @@ export const terminateUserActiveDirectCalls = (userId, reason = "moderation_acti
 
     finishDirectCall(ioInstance, call, { reason, event: "direct_call:ended", endedByUserId: userIdStr });
     return call;
-};
+}
 
 // A relationship change must close only the call shared by its two participants.
 export function terminateDirectCallBetweenUsers(userId, partnerId) {
     if (!ioInstance || !userId || !partnerId) return;
+    if (routeDirect) return closeCoordinatedCall(userId, partnerId);
+    return endLocalPair(userId, partnerId);
+}
+
+function endLocalPair(userId, partnerId) {
     const actor = userId.toString();
     const partner = partnerId.toString();
     const call = activeDirectCalls.get(userToDirectCall.get(actor));
@@ -183,7 +218,7 @@ export const revokeUserSessions = async (userId, status = "banned", reason = "Po
 
     // 2. Terminate any active direct 1-on-1 call
     try {
-        terminateUserActiveDirectCalls(userIdStr, "moderation_action");
+        await terminateUserActiveDirectCalls(userIdStr, "moderation_action");
     } catch (err) {
         console.warn("Failed to terminate direct call during session revocation:", err?.message);
     }
@@ -253,7 +288,7 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
     const io = new Server(server, {
         cors: corsOptions,
     });
-    const miniDateLobby = createMiniDateLobby();
+    let miniDateLobby = createMiniDateLobby();
 
     // Handshake middleware for JWT authentication
     io.use(async (socket, next) => {
@@ -1133,6 +1168,53 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
         });
 
         // ==========================================
+        if (!router) {
+            bindDirect(socket);
+        } else {
+            const forward = async (event, data, ack) => {
+                const result = await router({ event, data, id: socket.id, userId: socket.userId,
+                    expiresAt: socket.data.authExpiresAt });
+                if (typeof ack === "function") ack(result);
+                else if (!result.success) socket.emit("call:error", result);
+            };
+            for (const event of directEvents) socket.on(event, (data, ack) => forward(event, data, ack));
+            socket.on("disconnect", () => forward("disconnect"));
+        }
+
+        socket.on("disconnect", async () => {
+            clearTimeout(expiryTimer);
+            clearSocketRateLimits(socket.id);
+            // Handle presence tracking with disconnect grace period
+            if (socket.userId) {
+                await presenceRegistration;
+                await userDisconnected(socket.userId, socket.id, async (lastSeenAt) => {
+                    try {
+                        if (mongoose.connection?.readyState === 1) {
+                            await User.findByIdAndUpdate(socket.userId, { lastSeenAt });
+                            await broadcastPresenceUpdate(io, socket.userId, false, lastSeenAt);
+                        }
+                    } catch (err) {
+                        console.error("Error processing disconnect presence grace expiration:", err);
+                    }
+                });
+            }
+
+        });
+
+        expireSession();
+        if (socket.connected) {
+            socket.join(`auth-session:${socket.data.authDigest}`);
+            socket.join(`user:${socket.userId}`);
+            presenceRegistration = Promise.resolve(userConnected(socket.userId, socket.id))
+                .then((wasOffline) => {
+                    if (wasOffline && socket.connected) return broadcastPresenceUpdate(io, socket.userId, true);
+                })
+                .catch((err) => console.error("Error registering online presence:", err));
+        }
+    });
+
+    function bindDirect(socket) {
+        const socketSessionIsCurrent = () => socket.connected && Date.now() < socket.data.authExpiresAt;
         // 3. 1-ON-1 DIRECT VIDEO CALLING (MUTUAL ACTIVE MATCHES ONLY)
         // ==========================================
         socket.on("mini-date:join", async (data, ack) => {
@@ -1341,23 +1423,28 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                         finishDirectCall(io, callSession, { reason: "cancelled" });
                         throw error;
                     }
-                    if (!claimed.modifiedCount || !isRinging(callSession) || !io.sockets.sockets.get(miniDate.targetSocketId)?.connected) {
+                    if (!claimed.modifiedCount || !(await io.in(miniDate.targetSocketId).fetchSockets()).length ||
+                        !socketSessionIsCurrent() || !isRinging(callSession)) {
                         finishDirectCall(io, callSession, { reason: "cancelled" });
                         return rejectCall(ack, "CALL_NOT_FOUND", "This date is no longer available.", false);
                     }
                     io.to(`user:${socket.userId}`).to(`user:${calleeId}`).emit("mini-date:updated", { conversationId });
                 }
 
-                callSession.initiationWrite = recordCallInitiated({
+                callSession.initiationWrite = persistCall(() => recordCallInitiated({
                     callId,
                     callerId: socket.userId,
                     calleeId,
                     conversationId,
                     callType,
                     receiverAlerted,
-                });
-                await callSession.initiationWrite;
-                if (!isRinging(callSession)) {
+                }));
+                if (!await callSession.initiationWrite) {
+                    finishDirectCall(io, callSession, { reason: "cancelled" });
+                    return rejectCall(ack, "HISTORY_UNAVAILABLE", "Call could not be saved. Please retry.", true, callId);
+                }
+                if (!socketSessionIsCurrent() || !isRinging(callSession)) {
+                    finishDirectCall(io, callSession, { reason: "cancelled" });
                     return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended");
                 }
 
@@ -1449,11 +1536,15 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                 } else {
                     dismissCalleeRinging(io, call, "accepted", socket.id);
                 }
-                call.acceptanceWrite = call.initiationWrite.then(() => recordCallAccepted({ callId }));
+                call.acceptanceWrite = call.initiationWrite.then(() => persistCall(() => recordCallAccepted({ callId })));
             }
 
-            await call.acceptanceWrite;
-            if (activeDirectCalls.get(callId) !== call) {
+            if (!await call.acceptanceWrite) {
+                finishDirectCall(io, call, { reason: "cancelled" });
+                return rejectCall(ack, "HISTORY_UNAVAILABLE", "Call could not be saved. Please retry.", true, callId);
+            }
+            if (!socketSessionIsCurrent() || activeDirectCalls.get(callId) !== call) {
+                finishDirectCall(io, call, { reason: "cancelled" });
                 return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", true, callId);
             }
             if (firstAcceptance) {
@@ -1519,7 +1610,7 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
             if (!isCallOwner(call) || targetUserId !== partnerId) {
                 return rejectCall(ack, "CALL_UNAUTHORIZED", "Not authorized for this call session", true, callId);
             }
-            if (call.status !== "connected") {
+            if (call.status !== "connected" || !(await call.acceptanceWrite)) {
                 return rejectCall(ack, "CALL_NOT_CONNECTED", "Call has not been accepted", true, callId);
             }
 
@@ -1535,8 +1626,11 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                     return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", false, callId);
                 }
                 const userPair = Match.getCanonicalPair(call.callerId, call.calleeId);
-                const activeMatch = await Match.findOne({ userPair, status: "active" });
-                if (!activeMatch) return rejectCall(ack, "CALL_UNAUTHORIZED", "Signaling requires an active connection", true, callId);
+                const [activeMatch, blocked] = await Promise.all([
+                    Match.findOne({ userPair, status: "active" }),
+                    Block.isBlockedBidirectional(call.callerId, call.calleeId),
+                ]);
+                if (blocked || !activeMatch) return rejectCall(ack, "CALL_UNAUTHORIZED", "Signaling requires an active connection", true, callId);
                 if (!socketSessionIsCurrent() || getLiveCall(callId) !== call) {
                     return rejectCall(ack, "CALL_NOT_FOUND", "Call session already ended", true, callId);
                 }
@@ -1574,46 +1668,75 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
             if (typeof ack === "function") ack({ success: true });
         });
 
-        socket.on("disconnect", async () => {
-            clearTimeout(expiryTimer);
+        socket.on("disconnect", () => {
             miniDateLobby.leave(socket);
-            // Clean up rate limits on socket disconnect
             clearSocketRateLimits(socket.id);
-
-            // Release signaling ownership before waiting for presence I/O.
             const call = activeDirectCalls.get(userToDirectCall.get(socket.userId));
             if (call && (isCallOwner(call) || call.miniDate?.targetSocketId === socket.id)) {
                 finishDirectCall(io, call, { reason: "partner_disconnected", endedByUserId: socket.userId });
             }
-
-            // Handle presence tracking with disconnect grace period
-            if (socket.userId) {
-                await presenceRegistration;
-                await userDisconnected(socket.userId, socket.id, async (lastSeenAt) => {
-                    try {
-                        if (mongoose.connection?.readyState === 1) {
-                            await User.findByIdAndUpdate(socket.userId, { lastSeenAt });
-                            await broadcastPresenceUpdate(io, socket.userId, false, lastSeenAt);
-                        }
-                    } catch (err) {
-                        console.error("Error processing disconnect presence grace expiration:", err);
-                    }
-                });
-            }
-
         });
+    }
 
-        expireSession();
-        if (socket.connected) {
-            socket.join(`auth-session:${socket.data.authDigest}`);
-            socket.join(`user:${socket.userId}`);
-            presenceRegistration = Promise.resolve(userConnected(socket.userId, socket.id))
-                .then((wasOffline) => {
-                    if (wasOffline && socket.connected) return broadcastPresenceUpdate(io, socket.userId, true);
-                })
-                .catch((err) => console.error("Error registering online presence:", err));
-        }
-    });
-
+    const directEvents = new Set();
+    bindDirect({ on: event => { if (event !== "disconnect") directEvents.add(event); } });
+    const pending = new Map();
+    const router = isSocketRedisAdapterEnabled() ? createDirectCallRouter(io, {
+        reset() {
+            miniDateLobby = createMiniDateLobby();
+            for (const request of pending.values()) request.connected = false;
+            pending.clear();
+            void drainDirectCalls(io, 2000);
+        },
+        async reconcile() {
+            // An abruptly stopped edge replica cannot forward disconnect events.
+            const calls = [...activeDirectCalls.values()];
+            const owners = call => [call.callerSocketId, call.calleeSocketId || call.miniDate?.targetSocketId].filter(Boolean);
+            const snapshots = calls.map(call => [call, owners(call)]);
+            if (!calls.length) return;
+            const sockets = await io.in(snapshots.flatMap(([, ids]) => ids)).fetchSockets();
+            const live = new Set(sockets.map(peer => peer.id));
+            for (const [call, ids] of snapshots) {
+                if (ids.some(socketId => !live.has(socketId))) {
+                    finishDirectCall(io, call, { reason: "partner_disconnected" });
+                }
+            }
+        },
+        async dispatch(packet, current) {
+            const { event, id, userId, expiresAt, data } = packet;
+            if (event === "terminate") {
+                if (packet.partnerId) endLocalPair(userId, packet.partnerId);
+                else endLocalUserCall(userId, packet.reason);
+                return { success: true };
+            }
+            if (event === "disconnect") {
+                const request = pending.get(id);
+                if (request) request.connected = false;
+            } else if (!directEvents.has(event) || Date.now() >= expiresAt) {
+                return { success: false, code: "CALL_UNAUTHORIZED" };
+            }
+            // Only the authenticated server socket supplies identity, never the client payload.
+            const state = pending.get(id) || { connected: true, count: 0 };
+            pending.set(id, state);
+            state.count++;
+            let handler;
+            bindDirect({
+                id, userId, data: { authExpiresAt: expiresAt },
+                get connected() { return state.connected && current(); },
+                on: (name, fn) => { if (name === event) handler = fn; },
+                join: room => io.in(id).socketsJoin(room),
+                emit: (name, payload) => io.to(id).emit(name, payload),
+                to: room => io.to(room).except(id),
+            });
+            try {
+                let result;
+                await handler(data, value => { result = value; });
+                return result || { success: true };
+            } finally {
+                if (!--state.count && pending.get(id) === state) pending.delete(id);
+            }
+        },
+    }) : null;
+    routeDirect = router;
     return io;
 };
