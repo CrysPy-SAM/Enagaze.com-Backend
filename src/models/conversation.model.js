@@ -51,7 +51,7 @@ const conversationSchema = new Schema(
 );
 
 // Compound index on participants and lastMessageAt for fast sorted conversation feeds
-conversationSchema.index({ participants: 1, lastMessageAt: -1 });
+conversationSchema.index({ participants: 1, lastMessageAt: -1, _id: -1 });
 conversationSchema.index({ hiddenFor: 1 });
 
 const Conversation = mongoose.model("Conversation", conversationSchema);
