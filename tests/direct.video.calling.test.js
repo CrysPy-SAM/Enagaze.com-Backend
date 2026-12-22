@@ -1,3 +1,4 @@
+import { stubCallHistory } from "./helpers/callHistory.js";
 import { checkSocketRateLimit } from "../src/utils/socketValidator.js";
 import Call from "../src/models/call.model.js";
 import { describe, it, before, after, beforeEach } from "node:test";
@@ -110,7 +111,9 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
     const origBlockIsBlockedBidirectional = Block.isBlockedBidirectional;
     const origConvFindById = Conversation.findById;
 
+    let restoreHistory;
     before(async () => {
+        restoreHistory = stubCallHistory();
         app = express();
         app.use(express.json());
 
@@ -159,6 +162,7 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
     });
 
     after(async () => {
+        restoreHistory();
         User.findById = origUserFindById;
         Match.findOne = origMatchFindOne;
         Block.isBlockedBidirectional = origBlockIsBlockedBidirectional;
@@ -208,6 +212,22 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
             assert.equal(ack.success, true);
             return { callId: ack.callId };
         }
+
+        it("retries history writes under the same call ID and releases ownership after a permanent failure", async t => {
+            const caller = await open(t, tokenA);
+            inMemoryMatches.push({ userPair: Match.getCanonicalPair(callerId, calleeId), status: "active" });
+            const ids = [];
+            const write = t.mock.method(Call, "findOneAndUpdate", async filter => {
+                ids.push(filter.callId);
+                return null;
+            });
+            const result = await command(caller, "call:initiate", { targetUserId: calleeId });
+            assert.equal(result.code, "HISTORY_UNAVAILABLE");
+            assert.equal(ids.length, 3);
+            assert.equal(new Set(ids).size, 1);
+            write.mock.restore();
+            assert.ok((await ring(caller)).callId);
+        });
 
         it("admits the call owners, including a callee connecting after a notification", async (t) => {
             const caller = await open(t, tokenA);
