@@ -1,3 +1,4 @@
+import { stubCallHistory } from "./helpers/callHistory.js";
 import { applyConversationUpdate, claimMessageDispatch } from "./helpers/chatSendPersistence.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
@@ -115,7 +116,9 @@ describe("Prompt 10: Consent-Based Match Requests, Connections, Chat & Video Cal
     const origConvFindOne = Conversation.findOne;
     const origConvCreate = Conversation.create;
 
+    let restoreHistory;
     before(async () => {
+        restoreHistory = stubCallHistory();
         app = express();
         app.use(express.json());
 
@@ -179,6 +182,7 @@ describe("Prompt 10: Consent-Based Match Requests, Connections, Chat & Video Cal
     });
 
     after(async () => {
+        restoreHistory();
         User.findById = origUserFindById;
         User.find = origUserFind;
         Block.getBlockedUserIds = origBlockGetBlockedUserIds;
