@@ -28,7 +28,7 @@ const blockSchema = new Schema(
 
 // Compound unique index prevents duplicate active block relationships
 blockSchema.index({ blocker: 1, blocked: 1 }, { unique: true });
-blockSchema.index({ blocked: 1 });
+blockSchema.index({ blocked: 1, blocker: 1 });
 
 const isBlockDbReady = () => Boolean(mongoose.connection?.readyState === 1 || (Block.exists && Block.exists !== mongoose.Model.exists));
 
