@@ -1,4 +1,5 @@
 import mongoose, { Schema } from "mongoose";
+import { safeLean } from "../utils/queryHelper.js";
 
 const blockSchema = new Schema(
     {
@@ -55,9 +56,11 @@ blockSchema.statics.isBlockedBidirectional = async function (userIdA, userIdB) {
 blockSchema.statics.getBlockedUserIds = async function (userId) {
     if (!userId || !isBlockDbReady()) return [];
 
-    const records = await this.find({
-        $or: [{ blocker: userId }, { blocked: userId }],
-    }).select("blocker blocked");
+    const records = await safeLean(
+        this.find({
+            $or: [{ blocker: userId }, { blocked: userId }],
+        }).select("blocker blocked")
+    );
 
     const idSet = new Set();
     const currentIdStr = userId.toString();
