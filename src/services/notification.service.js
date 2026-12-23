@@ -345,6 +345,39 @@ export const getUnreadNotificationCounts = async (userId) => {
     const isDbConnected = mongoose.connection.readyState === 1;
 
     if (isDbConnected) {
+        if (typeof Notification.aggregate === "function") {
+            const recipientId = mongoose.isValidObjectId(userId)
+                ? new mongoose.Types.ObjectId(userId.toString())
+                : userId;
+            const blockedObjIds = blockedUserIds.map((id) =>
+                mongoose.isValidObjectId(id) ? new mongoose.Types.ObjectId(id.toString()) : id
+            );
+            const rows = await Notification.aggregate([
+                {
+                    $match: {
+                        recipient: recipientId,
+                        read: false,
+                        ...(blockedObjIds.length > 0 ? { sender: { $nin: blockedObjIds } } : {}),
+                    },
+                },
+                {
+                    $group: {
+                        _id: "$type",
+                        count: { $sum: 1 },
+                    },
+                },
+            ]);
+            let total = 0;
+            let likes = 0;
+            let requests = 0;
+            for (const row of rows) {
+                total += row.count;
+                if (row._id === "like") likes = row.count;
+                else if (row._id === "match_request") requests = row.count;
+            }
+            return { total, likes, requests };
+        }
+
         const [total, likes, requests] = await Promise.all([
             Notification.countDocuments({
                 recipient: userId,
