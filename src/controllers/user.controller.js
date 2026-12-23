@@ -243,7 +243,10 @@ const register = async (req, res) => {
 // ==========================================
 const getMyProfile = async (req, res) => {
     try {
-        const user = await User.findById(req.user._id);
+        // Reuse the authenticated user already hydrated by protect middleware to avoid a duplicate DB round-trip
+        const user = (req.user && typeof req.user.toJSON === "function")
+            ? req.user
+            : await User.findById(req.user._id);
         if (!user) {
             return res.status(httpStatus.NOT_FOUND).json({
                 success: false,
@@ -253,7 +256,7 @@ const getMyProfile = async (req, res) => {
 
         return res.status(httpStatus.OK).json({
             success: true,
-            profile: user.toJSON()
+            profile: typeof user.toJSON === "function" ? user.toJSON() : user
         });
     } catch (e) {
         console.error("Get profile error:", e);
