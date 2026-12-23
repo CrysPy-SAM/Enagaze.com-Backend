@@ -3,6 +3,7 @@ import { getStorageAdapter } from "./services/storage.service.js";
 import { startPhotoCleanupSweep } from "./services/photoCleanup.service.js";
 import { startMiniDateReminders } from "./services/miniDateReminder.service.js";
 import { createServer } from "node:http";
+import { gzip } from "node:zlib";
 import { Server } from "socket.io";
 import mongoose from "mongoose";
 import cors from "cors";
@@ -105,6 +106,61 @@ app.use(cors(corsOptions));
 
 app.use(express.json({ limit: "40kb" }));
 app.use(express.urlencoded({ limit: "40kb", extended: true }));
+
+// Lightweight zero-dependency gzip compression for JSON/text responses >= 1KB
+app.use((req, res, next) => {
+  const acceptEncoding = req.headers["accept-encoding"] || "";
+  if (req.method === "HEAD" || !acceptEncoding.includes("gzip")) {
+    return next();
+  }
+
+  const originalSend = res.send.bind(res);
+  res.send = (body) => {
+    if (
+      res.headersSent ||
+      res.getHeader("Content-Encoding") ||
+      res.statusCode === 204 ||
+      res.statusCode === 304 ||
+      body === undefined ||
+      body === null
+    ) {
+      return originalSend(body);
+    }
+
+    const isJsonOrText =
+      typeof body === "string" ||
+      (typeof body === "object" && !Buffer.isBuffer(body)) ||
+      (Buffer.isBuffer(body) && /^(application\/json|text\/)/i.test(String(res.getHeader("Content-Type") || "")));
+
+    if (!isJsonOrText) {
+      return originalSend(body);
+    }
+
+    const buf = Buffer.isBuffer(body)
+      ? body
+      : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+
+    if (buf.length < 1024) {
+      return originalSend(body);
+    }
+
+    if (!res.getHeader("Content-Type") && typeof body === "object" && !Buffer.isBuffer(body)) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+    }
+
+    gzip(buf, (err, compressed) => {
+      if (err || res.headersSent) {
+        return originalSend(body);
+      }
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Length", compressed.length);
+      res.append("Vary", "Accept-Encoding");
+      return originalSend(compressed);
+    });
+    return res;
+  };
+  next();
+});
 
 // Liveness check handler: confirms the Node.js process is running and accepting HTTP requests
 const handleLivenessCheck = (req, res) => {
