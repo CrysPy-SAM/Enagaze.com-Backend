@@ -193,10 +193,20 @@ const swipe = async (req, res) => {
     }
 
     try {
-        // 4. Verify target user exists and is eligible
-        const targetUser = await User.findById(targetUserId).select(
-            "name dob gender bio photos interests isProfileComplete"
-        );
+        // 4. Execute independent pre-swipe validation reads in parallel (cuts 4 sequential DB round-trips to 1)
+        const userPair = Match.getCanonicalPair(req.user._id, targetUserId);
+        const [targetUser, isBlocked, existingMatchRecord, existingSwipe] = await Promise.all([
+            User.findById(targetUserId).select(
+                "name dob gender bio photos interests isProfileComplete"
+            ),
+            Block.isBlockedBidirectional(req.user._id, targetUserId),
+            Match.findOne({ userPair }),
+            Swipe.findOne({
+                fromUser: req.user._id,
+                toUser: targetUserId,
+            }),
+        ]);
+
         if (!targetUser) {
             return res.status(httpStatus.NOT_FOUND).json({
                 success: false,
@@ -214,7 +224,6 @@ const swipe = async (req, res) => {
         }
 
         // 4b. Enforce bidirectional block check
-        const isBlocked = await Block.isBlockedBidirectional(req.user._id, targetUserId);
         if (isBlocked) {
             return res.status(httpStatus.FORBIDDEN).json({
                 success: false,
@@ -224,9 +233,6 @@ const swipe = async (req, res) => {
         }
 
         // 4c. Verify not previously unmatched
-        const existingMatchRecord = await Match.findOne({
-            userPair: Match.getCanonicalPair(req.user._id, targetUserId),
-        });
         if (existingMatchRecord && existingMatchRecord.status === "unmatched") {
             return res.status(httpStatus.FORBIDDEN).json({
                 success: false,
@@ -236,11 +242,6 @@ const swipe = async (req, res) => {
         }
 
         // 5. Check if user has already swiped on targetUser
-        const existingSwipe = await Swipe.findOne({
-            fromUser: req.user._id,
-            toUser: targetUserId,
-        });
-
         if (existingSwipe) {
             // Idempotent duplicate retry if action matches
             if (existingSwipe.action === action) {
