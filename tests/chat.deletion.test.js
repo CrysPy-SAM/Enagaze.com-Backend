@@ -7,6 +7,7 @@ import { Match } from "../src/models/match.model.js";
 import { Conversation } from "../src/models/conversation.model.js";
 import { Message } from "../src/models/message.model.js";
 import { Block } from "../src/models/block.model.js";
+import { DeletedMessageEvidence } from "../src/models/deletedMessageEvidence.model.js";
 
 import {
     getConversations,
@@ -82,7 +83,11 @@ describe("WhatsApp-Inspired Chat & Message Deletion Test Suite", () => {
     let inMemoryMessages = [];
     let originalReadyStateDescriptor;
 
+    const originalEvidenceUpdate = DeletedMessageEvidence.updateOne;
+    after(() => { DeletedMessageEvidence.updateOne = originalEvidenceUpdate; });
+
     before(async () => {
+        DeletedMessageEvidence.updateOne = async () => ({ upsertedCount: 1 });
         originalReadyStateDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
         Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true, writable: true });
 
