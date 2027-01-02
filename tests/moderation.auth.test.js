@@ -307,6 +307,7 @@ describe("Prompt 6.1: Moderator Authorization & Privilege Escalation Security Su
                 }),
             });
             Report.findById = (id) => ({
+                select() { return this; },
                 populate: () => ({
                     populate: () => ({
                         populate: () => Promise.resolve({
