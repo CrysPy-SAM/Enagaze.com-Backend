@@ -1,6 +1,6 @@
 import httpStatus from "http-status";
 import mongoose from "mongoose";
-import { User } from "../models/user.model.js";
+import { User, evaluateAccountStatus, restrictedAccountConditions } from "../models/user.model.js";
 import { Match } from "../models/match.model.js";
 import { MatchRequest } from "../models/matchRequest.model.js";
 import { Block } from "../models/block.model.js";
@@ -113,6 +113,9 @@ export function computeSearchRelevance(user, rawTerm) {
  * GET /api/v1/users/search
  * Search people by username and display name with partial matching and relationship resolution.
  */
+// Ranking keeps page * limit candidates in memory, so the depth must be bounded.
+const MAX_SEARCH_PAGE = 20;
+
 export const searchUsers = async (req, res) => {
     try {
         const currentUserId = req.user?._id;
@@ -127,8 +130,8 @@ export const searchUsers = async (req, res) => {
         const page = Math.max(1, parseInt(req.query.page, 10) || 1);
         const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
 
-        // If query is empty, return empty list gracefully without throwing an error
-        if (!rawQuery) {
+        // If query is empty or beyond the last page, return empty list gracefully without throwing an error
+        if (!rawQuery || page > MAX_SEARCH_PAGE) {
             return res.status(httpStatus.OK).json({
                 success: true,
                 users: [],
@@ -167,6 +170,7 @@ export const searchUsers = async (req, res) => {
         const candidateFilter = {
             _id: { $nin: excludedIds },
             isProfileComplete: true,
+            $nor: restrictedAccountConditions(),
             $or: [
                 { username: { $regex: searchRegex } },
                 { name: { $regex: searchRegex } },
@@ -342,7 +346,7 @@ export const searchUsers = async (req, res) => {
                 page,
                 limit,
                 total,
-                hasMore: startIndex + limit < total,
+                hasMore: page < MAX_SEARCH_PAGE && startIndex + limit < total,
             },
         });
     } catch (err) {
@@ -375,11 +379,11 @@ export const getPublicUserProfile = async (req, res) => {
             Block.isBlockedBidirectional(currentUserId, targetUserId),
             safeLean(
                 User.findById(targetUserId)
-                    .select("_id name username bio photos interests dob gender isProfileComplete")
+                    .select("_id name username bio photos interests dob gender isProfileComplete status suspensionExpiresAt")
             ),
         ]);
 
-        if (isBlocked || !targetUser) {
+        if (isBlocked || !targetUser || !evaluateAccountStatus(targetUser).allowed) {
             return res.status(httpStatus.NOT_FOUND).json({
                 success: false,
                 message: "User profile not found",
