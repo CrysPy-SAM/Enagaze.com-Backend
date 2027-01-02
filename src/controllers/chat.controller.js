@@ -2,6 +2,7 @@ import httpStatus from "http-status";
 import mongoose from "mongoose";
 import { Conversation } from "../models/conversation.model.js";
 import { Message } from "../models/message.model.js";
+import { deleteMessageContentForEveryone } from "../services/messageEvidence.service.js";
 import { Match } from "../models/match.model.js";
 import { Block } from "../models/block.model.js";
 import { getIO } from "./socketManager.js";
@@ -879,10 +880,7 @@ const deleteMessageForEveryone = async (req, res) => {
             });
         }
 
-        message.isDeletedForEveryone = true;
-        message.content = "This message was deleted";
-        message.deletedAt = new Date();
-        await message.save();
+        await deleteMessageContentForEveryone(message);
 
         const messageDto = toMessageDto(message);
 
