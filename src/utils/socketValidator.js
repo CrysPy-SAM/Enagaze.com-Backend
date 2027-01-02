@@ -78,6 +78,15 @@ export function isValidDirectCallSignal(signal) {
  */
 const rateLimitMap = new Map();
 
+// Account-keyed buckets outlive their socket, so drop idle ones once the map grows.
+const MAX_BUCKETS = 10000;
+const IDLE_BUCKET_MS = 10 * 60 * 1000;
+function pruneIdleBuckets(now) {
+    for (const [key, timestamps] of rateLimitMap) {
+        if (!timestamps.length || timestamps.at(-1) <= now - IDLE_BUCKET_MS) rateLimitMap.delete(key);
+    }
+}
+
 export function checkSocketRateLimit(key, maxRequests, windowMs) {
     if (isRateLimitRedisEnabled()) {
         return checkSocketRateLimitRedis(key, maxRequests, windowMs);
@@ -86,6 +95,7 @@ export function checkSocketRateLimit(key, maxRequests, windowMs) {
     const now = Date.now();
     let timestamps = rateLimitMap.get(key);
     if (!timestamps) {
+        if (rateLimitMap.size >= MAX_BUCKETS) pruneIdleBuckets(now);
         timestamps = [];
         rateLimitMap.set(key, timestamps);
     }
