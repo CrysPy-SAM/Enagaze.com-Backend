@@ -57,6 +57,19 @@ const reportSchema = new Schema(
             ref: "Conversation",
             default: null,
         },
+        // Messages captured when the report was filed. Moderator-only, hence select: false.
+        evidence: {
+            type: [{
+                _id: false,
+                message: { type: Schema.Types.ObjectId, ref: "Message" },
+                sender: { type: Schema.Types.ObjectId, ref: "User" },
+                content: String,
+                sentAt: Date,
+                deletedForEveryone: Boolean,
+            }],
+            select: false,
+            default: undefined,
+        },
         callId: {
             type: String,
             trim: true,

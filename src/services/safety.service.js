@@ -5,6 +5,7 @@ import { Report, REPORT_CATEGORIES, REPORT_CONTEXTS } from "../models/report.mod
 import { Match } from "../models/match.model.js";
 import { Conversation } from "../models/conversation.model.js";
 import { User } from "../models/user.model.js";
+import { collectConversationEvidence } from "./messageEvidence.service.js";
 import { endActiveCallBetweenUsers } from "../controllers/randomCallManager.js";
 import { getIO, terminateDirectCallBetweenUsers } from "../controllers/socketManager.js";
 
@@ -173,6 +174,7 @@ export async function reportUser(reporterId, reportedUserId, payload = {}) {
 
     // If conversationId is provided, verify reporter is actually a participant
     let validatedConvId = null;
+    let evidence;
     if (conversationId) {
         if (!mongoose.Types.ObjectId.isValid(conversationId)) {
             const err = new Error("Invalid conversation ID reference");
@@ -196,9 +198,13 @@ export async function reportUser(reporterId, reportedUserId, payload = {}) {
             throw err;
         }
         validatedConvId = conv._id;
+        // Only snapshot the conversation the reporter had with the reported user.
+        if (conv.participants.some((p) => p.toString() === reportedStr)) {
+            evidence = await collectConversationEvidence(conv._id);
+        }
     }
 
-    // Persist report without sensitive dumps
+    // Message evidence is stored for moderators only and never returned to the reporter
     const newReport = new Report({
         reporter: reporterId,
         reportedUser: reportedUserId,
@@ -206,11 +212,13 @@ export async function reportUser(reporterId, reportedUserId, payload = {}) {
         reason: String(reason || "").trim().slice(0, 1000),
         context,
         conversation: validatedConvId,
+        evidence,
         callId: callId ? String(callId).trim().slice(0, 100) : null,
         status: "pending",
     });
 
     await newReport.save();
+    newReport.evidence = undefined;
 
     return {
         success: true,

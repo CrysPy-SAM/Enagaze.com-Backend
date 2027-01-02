@@ -14,7 +14,6 @@ export const DEFAULT_APPROVED_HOSTS = Object.freeze([
     "images.unsplash.com",
     "lh3.googleusercontent.com",
     "res.cloudinary.com",
-    "example.com",
 ]);
 
 /**
@@ -410,6 +409,7 @@ export function validatePublicPhotoUrl(urlString, options = {}) {
 
     // Build approved host set from environment and defaults
     const approvedHosts = new Set(DEFAULT_APPROVED_HOSTS);
+    if (isDev) approvedHosts.add("example.com"); // Test fixtures only
 
     if (process.env.STORAGE_PUBLIC_BASE_URL) {
         try {
@@ -437,7 +437,6 @@ export function validatePublicPhotoUrl(urlString, options = {}) {
         } catch { /* ignore */ }
     }
     approvedHosts.add("enagaze-com-backend.onrender.com");
-    approvedHosts.add("engaze-com-backend.onrender.com");
 
     if (options.additionalApprovedHosts && Array.isArray(options.additionalApprovedHosts)) {
         for (const h of options.additionalApprovedHosts) {

@@ -271,6 +271,16 @@ export function evaluateAccountStatus(user, referenceDate = new Date()) {
     };
 }
 
+// Fields evaluateAccountStatus needs; include them when selecting a profile to show or contact.
+export const ACCOUNT_STATUS_FIELDS = "status suspensionExpiresAt";
+
+/** Query condition matching banned and currently suspended accounts, for use inside $nor. */
+export const restrictedAccountConditions = (now = new Date()) => [
+    { status: "banned" },
+    { status: "suspended", suspensionExpiresAt: null },
+    { status: "suspended", suspensionExpiresAt: { $gt: now } },
+];
+
 // Only clear the suspension that was actually observed by the caller.
 export async function resolveAuthenticationAccount(user) {
     if (!evaluateAccountStatus(user).wasExpired) return user;

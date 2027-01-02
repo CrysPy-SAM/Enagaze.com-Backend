@@ -1,6 +1,6 @@
 import httpStatus from "http-status";
 import mongoose from "mongoose";
-import { User, evaluateAccountStatus } from "../models/user.model.js";
+import { User, evaluateAccountStatus, ACCOUNT_STATUS_FIELDS } from "../models/user.model.js";
 import { Swipe } from "../models/swipe.model.js";
 import { Match } from "../models/match.model.js";
 import { Block } from "../models/block.model.js";
@@ -197,7 +197,7 @@ const swipe = async (req, res) => {
         const userPair = Match.getCanonicalPair(req.user._id, targetUserId);
         const [targetUser, isBlocked, existingMatchRecord, existingSwipe] = await Promise.all([
             User.findById(targetUserId).select(
-                "name dob gender bio photos interests isProfileComplete"
+                `name dob gender bio photos interests isProfileComplete ${ACCOUNT_STATUS_FIELDS}`
             ),
             Block.isBlockedBidirectional(req.user._id, targetUserId),
             Match.findOne({ userPair }),
@@ -207,7 +207,7 @@ const swipe = async (req, res) => {
             }),
         ]);
 
-        if (!targetUser) {
+        if (!targetUser || !evaluateAccountStatus(targetUser).allowed) {
             return res.status(httpStatus.NOT_FOUND).json({
                 success: false,
                 message: "Target profile not found",
@@ -530,7 +530,7 @@ const getMatches = async (req, res) => {
                     .limit(limit)
                     .populate({
                         path: "users",
-                        select: "name dob gender bio photos interests isProfileComplete",
+                        select: `name dob gender bio photos interests isProfileComplete ${ACCOUNT_STATUS_FIELDS}`,
                     })
             ),
         ]);
@@ -552,7 +552,7 @@ const getMatches = async (req, res) => {
                 if (blockedIdStrings.has(otherUser._id.toString())) return null;
 
                 const otherEligibility = checkUserEligibility(otherUser);
-                if (!otherEligibility.isEligible) return null;
+                if (!otherEligibility.isEligible || !evaluateAccountStatus(otherUser).allowed) return null;
 
                 return {
                     _id: m._id,

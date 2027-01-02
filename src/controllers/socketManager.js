@@ -34,6 +34,8 @@ import {
     getPresenceForViewer,
 } from "../services/presence.service.js";
 import { safeLean } from "../utils/queryHelper.js";
+import { guardSocketHandlers } from "../utils/guardSocketHandlers.js";
+import { deleteMessageContentForEveryone } from "../services/messageEvidence.service.js";
 import {
     isPlainObject,
     isValidObjectId,
@@ -347,6 +349,7 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
     ioInstance = io;
 
     io.on("connection", (socket) => {
+        guardSocketHandlers(socket);
         const socketSessionIsCurrent = () => socket.connected && Date.now() < socket.data.authExpiresAt;
         let presenceRegistration;
         let expiryTimer;
@@ -381,6 +384,11 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                 if (typeof ack === "function") ack({ success: false, message: "Authentication required" });
                 return;
             }
+            // Limits are per account so that reconnecting does not reset them
+            if (!(await checkSocketRateLimit(`user:${socket.userId}:presence:get`, 30, 10000))) {
+                if (typeof ack === "function") ack({ success: false, message: "Too many requests. Please wait a moment." });
+                return;
+            }
             const { targetUserId } = data || {};
             if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId)) {
                 if (typeof ack === "function") ack({ success: false, message: "Valid targetUserId required" });
@@ -388,13 +396,22 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
             }
 
             try {
-                const [targetUser, viewerUser] = await Promise.all([
+                const [targetUser, viewerUser, isBlocked] = await Promise.all([
                     User.findById(targetUserId).select("privacySettings lastSeenAt"),
                     User.findById(socket.userId).select("privacySettings"),
+                    Block.isBlockedBidirectional(socket.userId, targetUserId),
                 ]);
 
                 if (!targetUser) {
                     if (typeof ack === "function") ack({ success: false, message: "User not found" });
+                    return;
+                }
+
+                // Look the same as an offline user, so a block is not revealed
+                if (isBlocked) {
+                    if (typeof ack === "function") {
+                        ack({ success: true, userId: targetUserId, isOnline: false, lastSeenAt: null });
+                    }
                     return;
                 }
 
@@ -543,7 +560,7 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                 return;
             }
 
-            if (!(await checkSocketRateLimit(`${socket.id}:chat:send`, 10, 2000))) {
+            if (!(await checkSocketRateLimit(`user:${socket.userId}:chat:send`, 10, 2000))) {
                 const err = { message: "Message rate limit exceeded. Please slow down." };
                 socket.emit("chat:error", err);
                 if (typeof ack === "function") ack({ success: false, ...err });
@@ -796,6 +813,13 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                 return;
             }
 
+            if (!(await checkSocketRateLimit(`user:${socket.userId}:chat:delete`, 20, 10000))) {
+                const err = { message: "Delete rate limit exceeded. Please wait a moment." };
+                socket.emit("chat:error", err);
+                if (typeof ack === "function") ack({ success: false, ...err });
+                return;
+            }
+
             const { conversationId, messageId, deleteType } = data;
             if (!isValidObjectId(conversationId) || !isValidObjectId(messageId)) {
                 const err = { message: "Invalid conversation or message ID" };
@@ -849,10 +873,7 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                         return;
                     }
 
-                    message.isDeletedForEveryone = true;
-                    message.content = "This message was deleted";
-                    message.deletedAt = new Date();
-                    await message.save();
+                    await deleteMessageContentForEveryone(message);
 
                     const messageDto = toMessageDto(message);
                     const payload = {
@@ -1255,6 +1276,11 @@ export const connectToSocket = (server, { isDraining = () => false, miniDateDura
                 socket.emit("call:error", err);
                 if (typeof ack === "function") ack({ success: false, ...err });
                 return;
+            }
+
+            // Every attempt rings the other person's phone, so limit per account
+            if (!(await checkSocketRateLimit(`user:${socket.userId}:call:initiate`, 6, 60000))) {
+                return rejectCall(ack, "RATE_LIMITED", "Too many call attempts. Please wait a minute.", false);
             }
 
             const { targetUserId, conversationId, miniDateId } = data;

@@ -10,6 +10,8 @@ import { getJwtSecret } from "../src/config/jwt.js";
 import { User } from "../src/models/user.model.js";
 import { Call } from "../src/models/call.model.js";
 import { Notification } from "../src/models/notification.model.js";
+import { Match } from "../src/models/match.model.js";
+import { Block } from "../src/models/block.model.js";
 import callRouter from "../src/routes/call.routes.js";
 import {
     recordCallInitiated,
@@ -91,7 +93,16 @@ describe("Phase 2: Persistent Call History & Missed Call Notifications Test Suit
     let inMemoryNotifications = [];
     let originalReadyStateDescriptor;
 
+    const originalMatchFind = Match.find;
+    const originalGetBlocked = Block.getBlockedUserIds;
+    after(() => {
+        Match.find = originalMatchFind;
+        Block.getBlockedUserIds = originalGetBlocked;
+    });
+
     before(async () => {
+        Match.find = () => ({ select: () => ({ lean: async () => [] }) });
+        Block.getBlockedUserIds = async () => [];
         originalReadyStateDescriptor = Object.getOwnPropertyDescriptor(mongoose.connection, "readyState");
         Object.defineProperty(mongoose.connection, "readyState", { value: 1, configurable: true, writable: true });
 

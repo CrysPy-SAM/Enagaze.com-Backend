@@ -230,6 +230,13 @@ const register = async (req, res) => {
             user: newUser.toJSON()
         });
     } catch (e) {
+        // Two sign-ups can pass the availability check together; the unique index decides.
+        if (e.code === 11000) {
+            return res.status(httpStatus.CONFLICT).json({
+                success: false,
+                message: "Username already exists. Please choose another."
+            });
+        }
         console.error("Registration error:", e);
         return res.status(httpStatus.INTERNAL_SERVER_ERROR).json({
             success: false,

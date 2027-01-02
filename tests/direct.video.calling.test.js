@@ -1,5 +1,5 @@
 import { stubCallHistory } from "./helpers/callHistory.js";
-import { checkSocketRateLimit } from "../src/utils/socketValidator.js";
+import { checkSocketRateLimit, _testingRateLimits } from "../src/utils/socketValidator.js";
 import Call from "../src/models/call.model.js";
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
@@ -178,6 +178,7 @@ describe("Prompt 17: One-to-One Direct Video Calling for Established Connections
 
     beforeEach(() => {
         _resetInMemoryDirectCalls();
+        _testingRateLimits.clearAll(); // Every test calls as the same account
         inMemoryMatches = [];
         inMemoryBlockedPairs.clear();
         inMemoryConversations = [];
