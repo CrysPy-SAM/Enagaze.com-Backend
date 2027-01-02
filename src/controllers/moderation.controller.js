@@ -4,6 +4,13 @@ import { Report, REPORT_STATUSES, REPORT_ACTIONS } from "../models/report.model.
 import { User } from "../models/user.model.js";
 import { revokeUserSessions } from "./socketManager.js";
 
+// A suspension expires on its own, so it must never replace a permanent ban.
+const sendAlreadyBanned = (res) => res.status(httpStatus.CONFLICT).json({
+    success: false,
+    code: "ALREADY_BANNED",
+    message: "This account is permanently banned. Reinstate it before applying a suspension.",
+});
+
 /**
  * GET /api/v1/moderation/reports
  * List reports with optional status filtering and pagination.
@@ -70,6 +77,7 @@ export const getReportDetailsHandler = async (req, res) => {
 
     try {
         const report = await Report.findById(reportId)
+            .select("+evidence")
             .populate({
                 path: "reporter",
                 select: "name photos email role",
@@ -186,6 +194,7 @@ export const updateReportStatusHandler = async (req, res) => {
                 const hours = Math.max(1, Math.min(8760, Number(suspensionDurationHours) || 24));
                 const expiresAt = new Date(Date.now() + hours * 3600 * 1000);
 
+                if (reportedUser.status === "banned") return sendAlreadyBanned(res);
                 reportedUser.status = "suspended";
                 reportedUser.suspensionExpiresAt = expiresAt;
                 reportedUser.suspensionReason = effectiveReason;
@@ -336,6 +345,7 @@ export const suspendUserHandler = async (req, res) => {
             });
         }
 
+        if (targetUser.status === "banned") return sendAlreadyBanned(res);
         targetUser.status = "suspended";
         targetUser.suspensionExpiresAt = expiresAt;
         targetUser.suspensionReason = effectiveReason;
