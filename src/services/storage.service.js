@@ -1,3 +1,4 @@
+import { evaluateProfileCompleteness } from "./eligibility.service.js";
 import crypto from "crypto";
 import { User } from "../models/user.model.js";
 import {
@@ -868,6 +869,7 @@ export async function confirmPhotoUpload(userId, payload) {
     const removed = preparePhotoMutation(user, photos, {
         key: publishedKey, expiresAt: tokenClaims.expiresAt, stagingKey: cloud ? key : undefined,
     });
+    user.isProfileComplete = evaluateProfileCompleteness(user).isComplete;
     await savePhotoMutation(user);
     for (const oldKey of removed) await dispatchMediaCleanup({ key: oldKey, userId });
 
@@ -894,6 +896,7 @@ export async function deleteProfilePhoto(userId, photoIndex) {
     const photos = [...user.photos];
     const [removedUrl] = photos.splice(photoIndex, 1);
     const removed = preparePhotoMutation(user, photos);
+    user.isProfileComplete = evaluateProfileCompleteness(user).isComplete;
     await savePhotoMutation(user);
     for (const key of removed) await dispatchMediaCleanup({ key, userId });
 
