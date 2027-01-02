@@ -2,6 +2,9 @@ import httpStatus from "http-status";
 import mongoose from "mongoose";
 import Call from "../models/call.model.js";
 import { Notification } from "../models/notification.model.js";
+import { Match } from "../models/match.model.js";
+import { Block } from "../models/block.model.js";
+import { canViewerSeeLastSeen } from "../services/presence.service.js";
 
 const isCallDbReady = () => Boolean(mongoose.connection?.readyState === 1 || (Call.findOne && Call.findOne !== mongoose.Model.findOne));
 
@@ -295,12 +298,28 @@ export const getCallHistory = async (req, res) => {
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit)
-                .populate("caller", "name username photos gender dob lastSeenAt")
-                .populate("receiver", "name username photos gender dob lastSeenAt")
+                .populate("caller", "name username photos gender dob lastSeenAt privacySettings")
+                .populate("receiver", "name username photos gender dob lastSeenAt privacySettings")
                 .lean(),
             Call.countDocuments(query),
             getUnseenMissedCallsCount(userId),
         ]);
+
+        // Last seen follows the same privacy and block rules as everywhere else
+        const pairs = calls.filter((call) => call.caller && call.receiver)
+            .map((call) => Match.getCanonicalPair(call.caller._id, call.receiver._id));
+        const [blockedIds, activeMatches] = pairs.length ? await Promise.all([
+            Block.getBlockedUserIds(userId),
+            Match.find({ userPair: { $in: pairs }, status: "active" }).select("users").lean(),
+        ]) : [[], []];
+        const blocked = new Set(blockedIds.map(String));
+        const matched = new Set(activeMatches.flatMap((match) => match.users.map(String)));
+        const visibleLastSeen = (partner) => {
+            const id = partner._id.toString();
+            return !blocked.has(id) && canViewerSeeLastSeen(partner, req.user, matched.has(id))
+                ? partner.lastSeenAt || null
+                : null;
+        };
 
         const formattedCalls = calls.map((call) => {
             const isCaller = call.caller && call.caller._id.toString() === userId.toString();
@@ -325,7 +344,7 @@ export const getCallHistory = async (req, res) => {
                           username: partner.username || "",
                           photos: partner.photos || [],
                           gender: partner.gender || "",
-                          lastSeenAt: partner.lastSeenAt || null,
+                          lastSeenAt: visibleLastSeen(partner),
                       }
                     : null,
                 status: displayStatus,
