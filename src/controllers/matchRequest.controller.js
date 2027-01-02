@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import { MatchRequest } from "../models/matchRequest.model.js";
 import { Match } from "../models/match.model.js";
 import { Conversation } from "../models/conversation.model.js";
-import { User } from "../models/user.model.js";
+import { User, evaluateAccountStatus, ACCOUNT_STATUS_FIELDS } from "../models/user.model.js";
 import { Block } from "../models/block.model.js";
 import { findOrCreateCanonicalMatchAndConversation } from "../services/matching.service.js";
 import {
@@ -53,9 +53,9 @@ export const sendMatchRequest = async (req, res) => {
     try {
         // 4. Verify target user exists and is eligible
         const targetUser = await User.findById(targetUserId).select(
-            "name dob gender bio photos interests isProfileComplete"
+            `name dob gender bio photos interests isProfileComplete ${ACCOUNT_STATUS_FIELDS}`
         );
-        if (!targetUser) {
+        if (!targetUser || !evaluateAccountStatus(targetUser).allowed) {
             return res.status(httpStatus.NOT_FOUND).json({
                 success: false,
                 message: "Target profile not found",
@@ -423,6 +423,12 @@ export const getOutgoingMatchRequests = async (req, res) => {
 // ==========================================
 // 4. ACCEPT MATCH REQUEST (B accepts A's request)
 // ==========================================
+const sendUnmatched = (res) => res.status(httpStatus.FORBIDDEN).json({
+    success: false,
+    code: "MATCH_UNMATCHED",
+    message: "This connection is no longer active.",
+});
+
 export const acceptMatchRequest = async (req, res) => {
     const { requestId } = req.params;
 
@@ -463,12 +469,23 @@ export const acceptMatchRequest = async (req, res) => {
             ? senderUser._id.toString()
             : matchRequest.sender.toString();
 
-        // 2. Idempotent acceptance retry
+        // 2. Enforce block check before revealing any connection
+        const isBlocked = await Block.isBlockedBidirectional(req.user._id, senderId);
+        if (isBlocked) {
+            return res.status(httpStatus.FORBIDDEN).json({
+                success: false,
+                code: "BLOCKED_USER",
+                message: "Interaction not permitted.",
+            });
+        }
+
+        // 3. Idempotent acceptance retry
         if (matchRequest.status === "accepted") {
             const { match, conversation } = await findOrCreateCanonicalMatchAndConversation(
                 senderId,
                 req.user._id
             );
+            if (match.status === "unmatched") return sendUnmatched(res);
             return res.status(httpStatus.OK).json({
                 success: true,
                 duplicate: true,
@@ -483,22 +500,12 @@ export const acceptMatchRequest = async (req, res) => {
             });
         }
 
-        // 3. State transition validation: Only pending requests can be accepted
+        // 4. State transition validation: Only pending requests can be accepted
         if (matchRequest.status !== "pending") {
             return res.status(httpStatus.CONFLICT).json({
                 success: false,
                 code: "INVALID_STATE_TRANSITION",
                 message: `Cannot accept match request with status: ${matchRequest.status}`,
-            });
-        }
-
-        // 4. Enforce block check
-        const isBlocked = await Block.isBlockedBidirectional(req.user._id, senderId);
-        if (isBlocked) {
-            return res.status(httpStatus.FORBIDDEN).json({
-                success: false,
-                code: "BLOCKED_USER",
-                message: "Interaction not permitted.",
             });
         }
 
@@ -513,7 +520,7 @@ export const acceptMatchRequest = async (req, res) => {
         }
 
         const senderElig = checkUserEligibility(senderUser);
-        if (!senderElig.isEligible) {
+        if (!senderElig.isEligible || !evaluateAccountStatus(senderUser).allowed) {
             return res.status(httpStatus.FORBIDDEN).json({
                 success: false,
                 code: "SENDER_INELIGIBLE",
@@ -536,6 +543,7 @@ export const acceptMatchRequest = async (req, res) => {
                     senderId,
                     req.user._id
                 );
+                if (match.status === "unmatched") return sendUnmatched(res);
                 return res.status(httpStatus.OK).json({
                     success: true,
                     duplicate: true,
@@ -561,6 +569,7 @@ export const acceptMatchRequest = async (req, res) => {
             senderId,
             req.user._id
         );
+        if (match.status === "unmatched") return sendUnmatched(res);
 
         // 8. Notifications & Socket.IO events
         const io = req.app?.get("io") || getIO();
